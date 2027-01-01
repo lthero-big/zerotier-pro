@@ -17,7 +17,9 @@ This project (**ZeroTier Portal Edition**) is a derivative open-source work adap
 3. **zerotier/ZeroTierOne**
    - Upstream repository: https://github.com/zerotier/ZeroTierOne
    - Submodule path: `externals/core` (v1.16.2)
-   - License: Mozilla Public License 2.0 (MPL-2.0) for `node/`, `osdep/`, `service/` (see `externals/core/LICENSE.txt` and `externals/core/LICENSE-MPL.txt`).
+   - Pinned commit: `fc5c3ec22090b5b2a0f274e863651fe9ca489bf4`, plus the build-only change in `tools/core-patches/0001-jni-1.16.2.patch`.
+   - License: Mozilla Public License 2.0 (MPL-2.0) for everything except `ext/` and `nonfree/` (see `externals/core/LICENSE.txt` and `externals/core/LICENSE-MPL.txt`). Some `java/` files still carry an older GPLv3-or-later header; upstream's `LICENSE.txt` places them under MPL-2.0.
+   - Code under `ext/` used by the build (http-parser, prometheus-cpp-lite) keeps its own license. No file under `nonfree/` is compiled into this app.
    - Role: ZeroTier core virtual networking protocol and JNI SDK (`libZeroTierOneJNI.so`).
 
 ## Major Modifications for PS Portal Edition (2027-01-01)

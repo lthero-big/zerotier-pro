@@ -2,52 +2,38 @@ name: Build APP
 
 on:
   push:
-    branches: [ "master", "old-android" ]
+    branches: [main]
   pull_request:
-    branches: [ "master" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
-      - uses: sparkfabrik/android-build-action@v1.5.0
+          submodules: recursive
+      - uses: actions/setup-java@v4
         with:
-          project-path: .
-          output-path: app-debug.apk
-          fastlane-env: "debug"
-          ruby-version: "3.3.0"
-      - uses: actions/upload-artifact@v3
-        if: github.event_name == 'pull_request'
-        name: Upload app APK
-        with:
-          name: App bundle
-          path: app-debug.apk
-      # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
-      - name: Setup build tool version variable
-        shell: bash
+          distribution: temurin
+          java-version: '17'
+      - name: Install pinned Android SDK packages
         run: |
-          BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
-          echo "BUILD_TOOL_VERSION=$BUILD_TOOL_VERSION" >> $GITHUB_ENV
-          echo Last build tool version is: $BUILD_TOOL_VERSION
-      - uses: r0adkll/sign-android-release@v1
-        if: github.event_name != 'pull_request'
-        name: Sign app APK
-        id: sign_app
-        with:
-          releaseDirectory: .
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-        env:
-          BUILD_TOOLS_VERSION: ${{ env.BUILD_TOOL_VERSION }}
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install 'platforms;android-35' 'build-tools;35.0.0' \
+            'ndk;28.2.13676358' 'cmake;3.22.1' > /dev/null
+      - name: Run unit tests and build release APK
+        run: ./tools/build-portal.sh release
+      # No signing key is configured here, so this APK is unsigned and cannot be
+      # installed. Installable builds are on the Releases page.
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
-        name: Upload signed app APK
         with:
-          name: Signed app bundle
-          path: ${{steps.sign_app.outputs.signedReleaseFile}}
+          name: unsigned-release-apk
+          path: app/build/outputs/apk/release/*-unsigned.apk
+          if-no-files-found: error
