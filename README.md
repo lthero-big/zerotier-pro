@@ -49,7 +49,7 @@ PS Portal 运行高度精简的 Sony 定制 Android 13 系统，常见手机版 
 ## 安装与使用
 
 ### 下载与校验
-从 [Releases](https://github.com/lthero-big/zerotier-pro/releases) 下载已签名的 `arm64-v8a` APK，并核对：
+从 [Releases](https://github.com/lthero-big/zerotier-psportal/releases) 下载已签名的 `arm64-v8a` APK，并核对：
 
 - v2.1.0 APK SHA-256：`f9f001b3b8689ddb55a65b3b3c36e0f826f8f8220c5101436c8baeacf5ef5529`
 - 签名证书 SHA-256：`6e6addaaddda3716520db46d86fff3507688dd1bcbae8d47cf9fabb965214c51`（自签名证书）
@@ -106,15 +106,15 @@ signing.keyPassword=your_key_password
 
 **Windows PowerShell：**
 ```powershell
-git clone --recursive https://github.com/lthero-big/zerotier-pro.git
-cd zerotier-pro
+git clone --recursive https://github.com/lthero-big/zerotier-psportal.git
+cd zerotier-psportal
 .\tools\build-portal.ps1 -BuildType Release
 ```
 
 **Linux / macOS：**
 ```bash
-git clone --recursive https://github.com/lthero-big/zerotier-pro.git
-cd zerotier-pro
+git clone --recursive https://github.com/lthero-big/zerotier-psportal.git
+cd zerotier-psportal
 ./tools/build-portal.sh release
 ```
 
