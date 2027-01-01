@@ -1,182 +1,124 @@
-<h1 align="center">
-  <img src="app/src/main/ic_launcher-playstore.png" alt="ZeroTier" width="120">
-  <br>
-  ZeroTier
-</h1>
+# ZeroTier Portal Edition
 
-<p align="center">非官方 ZeroTier Android 客户端</p>
+专为 **PlayStation Portal**（Android 13 / API 33，`arm64-v8a`，1920×1080 横屏）深度适配的开源 **ZeroTier** Android 客户端。
 
-<p align="center">
-  <a href="https://github.com/vnimy/ZeroTier-Android">GitHub 仓库</a> ·
-  <a href="https://zt.vnimy.com/app/zerotier.apk">下载 APK</a> ·
-  <a href="https://github.com/vnimy/ZeroTier-Android/issues">问题反馈</a>
-</p>
+让已临时解锁并可安装 APK 的 PS Portal 在连接任意联网 Wi-Fi 或手机热点后，直接加入自建 **ZeroTier / ZTNET** 虚拟局域网，稳定访问家中的 PS5、PC、Sunshine 等设备，无需随身携带 N1 / OpenWrt 便携网关。
 
-<p align="center">
-  <img src="screenshots/main_cn.png" alt="网络列表" width="150"/>
-  <img src="screenshots/peers_cn.png" alt="节点列表" width="150"/>
-  <img src="screenshots/moons_cn.png" alt="Moon 配置" width="150"/>
-</p>
+> **开源协议与署名**：本项目基于 [vnimy/ZeroTier-Android](https://github.com/vnimy/ZeroTier-Android) 与 [kaaass/ZerotierFix](https://github.com/kaaass/ZerotierFix)（**GNU GPL v2.0**）修改，底层使用 [zerotier/ZeroTierOne](https://github.com/zerotier/ZeroTierOne) `1.16.2`（**MPL-2.0**）JNI 核心。详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。本项目为非官方开源适配版，与 ZeroTier, Inc. 及 Sony Interactive Entertainment 无隶属关系。
 
-> 本项目是非官方客户端，与 ZeroTier, Inc. 没有隶属关系。ZeroTier 名称与图标归其权利人所有。
+---
 
-## 简介
+## 为什么需要 PS Portal 专用版？
 
-这是基于 [kaaass/ZerotierFix](https://github.com/kaaass/ZerotierFix) 维护的 ZeroTier Android 客户端，底层使用 ZeroTierOne 的 JNI SDK。当前版本为 **2.0.2**，包名已迁移为 `com.vnimy.zerotier`。
+PS Portal 运行高度精简的 Sony 定制 Android 13 系统，常见手机版 ZeroTier 客户端存在以下兼容问题：
 
-本项目主要面向自建 Planet / Moon 的使用场景，保留了官方的网络连接能力，并补充了适合日常使用的界面与快捷操作。
+1. **右上角三点菜单 / PopupMenu 闪退**：Sony 系统 `android.widget.PopupWindow.update` 在 AppCompat 溢出菜单弹出时触发 `WindowManager.LayoutParams.gravity` 空指针异常（`NullPointerException`）。
+2. **原生 `AlertDialog` 兼容异常**：部分系统弹窗在 Portal 上表现异常。
+3. **无系统文件选择器与摄像头**：`ACTION_OPEN_DOCUMENT` / `ACTION_GET_CONTENT` 无匹配组件，摄像头不可用，无法通过文件选择或扫码导入私有 Planet。
+4. **中文输入法 URL 误联想**：Sony 内置 iWnn 输入法在普通 URL 输入框默认开启中文拼音联想，容易把域名/路径拼成中文。
 
-## 功能
+本适配版针对以上问题进行了彻底重构，同时**完整保留 Android 标准 `VpnService` 授权机制**，不修改系统分区、不要求 Root、不依赖 GMS，可作为普通 APK 随时安装与卸载。
 
-- 加入、离开 ZeroTier 网络，查看网络详情
-- 查看当前网络的 Peer（节点）列表
-- 支持自建 Moon，并持久化 Moon 配置
-- 支持通过文件和 URL 导入自定义 Planet
-- 支持扫码导入 Planet 配置
-- 支持扫描网络二维码，自动识别并填入 Network ID
-- 快捷设置磁贴：Android 7.0+ 下拉面板一键连接/断开，长按打开 App
-- 通知栏显示连接状态，可直接断开
-- 可配置移动数据、IPv6 等网络选项
-- 官方 ZeroTier 橙色主题（#fac073），顶部栏与开关配色与官方客户端一致
-- 中英文界面
-- 应用内检查更新（读取当前 Planet 服务器的 `version.json`）
+---
 
-## 下载
+## 核心特性
 
-最新版本：**2.0.2 (versionCode 20)**
+### P0：自建 Planet 与可靠入网
+- **固定可见的「Planet 设置」入口**：主页面顶部常驻按钮直达独立普通页面，彻底告别溢出菜单闪退。
+- **HTTPS / HTTP URL 一键导入自定义 Planet**：
+  - 支持手动输入 URL（可选 Bearer Token、可选 SHA-256 校验值），不依赖系统文件选择器或摄像头。
+  - 按 ZeroTierOne `World.hpp` 格式执行严格二进制结构校验（头类型 `0x01`、长度边界、根节点数与端点完整性），拒绝 HTML 错误页或截断文件。
+  - 清晰展示当前生效模式（官方默认 Planet / 自定义 Planet）、World ID、根节点数、SHA-256 与导入结果。
+  - 下载或校验失败时**保留旧的有效配置，绝不破坏本机节点身份（`identity.secret`）**；支持一键恢复官方默认配置。
+- **主界面直接入网与真实状态展示**：
+  - 主界面直接输入 16 位十六进制 Network ID，支持「添加并连接」「仅添加」「高级选项」。
+  - 真实展示本机 10 位节点 ID、核心版本、在线状态、VPN 授权状态、控制器授权状态（如 `ACCESS_DENIED` / `NOT_FOUND` / `REQUESTING_CONFIGURATION` / `OK`）、分配的虚拟 IP 与错误信息，**绝不把已添加或未授权的网络误报为已连通**。
+- **默认分流不劫持全局网络**：默认仅路由 ZeroTier 控制器授权的虚拟网段与托管路由，不自动接管全部互联网流量或 DNS；全局路由需用户主动勾选。
 
-- APK：<https://zt.vnimy.com/app/zerotier.apk>
-- 更新检查：<https://zt.vnimy.com/version.json>
+### P1：PS Portal 交互与稳定性
+- **1920×1080 横屏双栏布局 + DualSense 手柄支持**：深灰原厂风格配色，高对比度琥珀色焦点框，全面支持触屏与手柄方向键 / 确认 / 返回。
+- **强制 ASCII 输入优化**：URL、Network ID、SHA-256、DNS、Moon ID 输入框自动避开中文拼音联想。
+- **切网与休眠唤醒自动恢复**：
+  - 异步初始化核心与 Planet 同步，杜绝主线程网络异常（`NetworkOnMainThreadException`）与 ANR。
+  - 监听物理网络切换与亮屏/唤醒事件，自动更新 `setUnderlyingNetworks`、重建并重保护 UDP Socket、立即唤醒 ZeroTier 后台任务重握手。
+  - TUN 配置指纹去重，避免控制器刷新配置时重复重建 `tun0` 造成串流抖动；移除热路径逐包调试日志，降低串流延迟。
+- **脱敏诊断与日志导出**：内置独立「诊断日志」页，展示设备环境、`/dev/tun`、`VpnDialogs`、Planet 摘要、虚拟 IP、托管路由与 Peers 状态，支持一键导出脱敏日志至应用外部专属目录（自动过滤 Token、Authorization、URL 查询凭证与 `identity.secret`）。
 
-### 从 1.x 升级
+---
 
-2.0 系列的包名从 `net.kaaass.zerotierfix` 改为 `com.vnimy.zerotier`，**不能直接覆盖安装**。
+## 安装与使用
 
-请先卸载旧版，再安装 2.0.2；网络、Moon、Planet 等配置需要重新添加。全新安装没有历史数据迁移负担。
+### 安装方式
+- **通过 Portal 控制台（推荐）**：使用 [psportal-console](https://github.com/Axixi2233/psportal-console) 的局域网无线装包功能上传已签名的 `arm64-v8a` APK。
+- **通过无线 / 有线 ADB**：
+  ```bash
+  adb connect <portal-ip>:<port>
+  adb install -r ZeroTier-Portal-v2.1.0-arm64-release.apk
+  ```
+- 包名为 `com.vnimy.zerotier.portal`，不会与手机版 `com.vnimy.zerotier` 或 `net.kaaass.zerotierfix` 冲突。
 
-## 使用
+### 首次入网步骤（以自建 ZTNET 为例）
+1. 打开 **ZeroTier Portal**，点击顶部 **`Planet 设置`**。
+2. 输入你的自建 Planet 下载地址（例如 `https://ztnet.example.com/api/planet`），点击 **`下载、校验并应用`**。确认左侧状态显示 **`自定义 Planet`** 且通过 World 结构校验。
+3. 返回主页面，在左侧输入你的 16 位 Network ID，点击 **`添加并连接`**。
+4. 首次连接会弹出 Android 系统 VPN 授权确认框（`VpnDialogs`），点击确认授权。
+5. 主页面左侧会显示本机 10 位 **节点 ID**（此时状态为 `等待控制器授权 (ACCESS_DENIED)`）。前往你的 ZTNET 网页后台勾选授权该节点。
+6. 授权后数秒内自动切换为 **`已连通`** 并显示分配的虚拟 IP 与托管路由，此时即可打开月光（Moonlight）或遥光连接家中设备。
 
-1. 安装并打开 App，首次连接时按系统提示授予 VPN 权限。
-2. 点击右下角 `+`，输入 16 位 Network ID 加入网络，也可以点击“扫描二维码”扫描包含 Network ID 的二维码自动填入，然后打开网络开关连接。
-3. 在设置中配置自建 Planet、Moon、移动数据、IPv6 等选项。
-4. 快捷设置：下拉通知栏 → 点击编辑（铅笔）→ 把 **ZeroTier** 拖入面板。点按连接/断开，长按打开 App。
-5. 连接后可在通知栏查看状态，或直接点击“断开”。
+### 导出诊断日志
+在顶部点击 **`诊断日志`** → **`导出脱敏日志`**，报告会保存至：
+```text
+/sdcard/Android/data/com.vnimy.zerotier.portal/files/diagnostics/zerotier-portal-diag-*.txt
+```
+可通过 `adb pull` 提取，文件已自动脱敏，不包含私钥、身份秘密或访问令牌。
 
-## 系统要求
+---
 
-| 项目 | 要求 |
-| --- | --- |
-| Android | 5.0（API 21）及以上 |
-| 快捷设置磁贴 | 7.0（API 24）及以上 |
-| CPU 架构 | arm64-v8a、armeabi-v7a |
-| 权限 | VPN；Android 13+ 建议授予通知权限 |
-
-当前 APK 只包含 ARM 架构，不包含 x86/x86_64。
-
-## 构建
+## 从源码构建
 
 ### 环境要求
-
 - JDK 17
-- Android SDK Platform 35
-- Android SDK Build-Tools 35.0.0
-- NDK 28.2.13676358（r28c）
-- CMake 3.22.1
-- Git（需要检出子模块）
+- Android SDK Platform 35 & Build-Tools 35.0.0
+- Android NDK `28.2.13676358`（r28c）
+- CMake `3.22.1`
+- Git（需检出 `externals/core` 子模块）
 
-Gradle Wrapper 使用 8.7，AGP 8.6.1。
-
-### local.properties
-
+### 配置 `local.properties`（不提交到 Git）
+在仓库根目录创建 `local.properties`：
 ```properties
 sdk.dir=/path/to/android-sdk
-ndk.dir=/path/to/android-sdk/ndk/android-ndk-r28c
-cmake.dir=/path/to/cmake-3.22.1
+cmake.dir=/path/to/android-sdk/cmake/3.22.1
+
+# 可选：Release 签名配置（也可通过环境变量 SIGNING_* 注入）
+signing.storeFile=/path/to/release.keystore
+signing.storePassword=your_store_password
+signing.keyAlias=your_key_alias
+signing.keyPassword=your_key_password
 ```
 
-说明：SDK 中的 NDK 目录名是 `android-ndk-r28c`，与 AGP 期望的版本号目录不一致，因此这里显式使用 `ndk.dir`。该配置在新版 AGP 中已标记为弃用，但当前构建仍然依赖它。
+### 一键构建（自动应用并还原 ZeroTierOne JNI 补丁）
 
-### 编译
-
-```bash
-git clone --recursive https://github.com/vnimy/ZeroTier-Android.git
-cd ZeroTier-Android
-
-# 构建前应用 JNI 适配补丁（适配 ZeroTierOne 1.16.2）
-git -C externals/core apply ../../tools/core-patches/0001-jni-1.16.2.patch
-
-./gradlew :app:assembleDebug
-
-# 构建完成后撤销补丁，保持子模块干净
-git -C externals/core apply -R ../../tools/core-patches/0001-jni-1.16.2.patch
-```
-
-Windows 下把最后一步换成：
-
+**Windows PowerShell：**
 ```powershell
-.\gradlew.bat :app:assembleDebug
+git clone --recursive <repo-url>
+cd Zerotier-portal
+.\tools\build-portal.ps1 -BuildType Release
 ```
 
-构建产物：
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
+**Linux / macOS：**
+```bash
+git clone --recursive <repo-url>
+cd Zerotier-portal
+./tools/build-portal.sh release
 ```
 
-如果使用配套的 `zt-stack/tools/build-client.sh` 构建，脚本会自动完成补丁应用与撤销，并按 `ZeroTier-<core 版本>-debug.apk` 命名产物。
+默认仅编译 PS Portal 原生架构 `arm64-v8a`（在 `core/build.gradle` 中可按需追加 `armeabi-v7a`）。
 
-### 签名
+---
 
-Debug 构建使用本机自动生成的 debug keystore。正式分发时请配置自己的 release keystore，并确保后续版本使用同一签名，否则无法覆盖升级。
-
-## 项目结构
-
-```text
-ZeroTier-Android/
-├── app/                    Android 应用（com.vnimy.zerotier）
-├── core/                   JNI 封装库（com.zerotier.sdk）
-├── externals/core/         ZeroTierOne 子模块（1.16.2）
-├── tools/core-patches/     JNI 构建时适配补丁
-├── screenshots/            应用截图
-├── gradle/                 Gradle Wrapper
-├── gradlew / gradlew.bat
-└── README.md
-```
-
-## 更新服务
-
-App 会向当前配置的 Planet 服务器请求 `version.json`，并据此提示更新。当前发布服务器使用以下文件：
-
-```json
-{
-  "versionCode": 20,
-  "versionName": "2.0.2",
-  "url": "https://zt.vnimy.com/app/zerotier.apk",
-  "notes": "全新应用：包名变更为 com.vnimy.zerotier，请卸载旧版后安装。"
-}
-```
-
-`versionCode` 必须是整数，且新版本要大于已安装版本。自建服务器时，把 `version.json` 和 APK 放到 Planet 文件服务的对应目录即可；文件名可以自定义，只要 `url` 指向实际地址。
-
-## 与上游的关系
-
-- 本项目基于 [kaaass/ZerotierFix](https://github.com/kaaass/ZerotierFix)。
-- 原始 Android 客户端代码来自对官方客户端的逆向工程，原始作者为 Grant Limberg（glimberg@gmail.com）。
-- JNI SDK 位于子模块 `externals/core`，当前锁定 ZeroTierOne 1.16.2，并通过 `tools/core-patches` 在构建时应用 JNI 适配。
-- 2.0 起，应用包名由 `net.kaaass.zerotierfix` 迁移为 `com.vnimy.zerotier`，显示名称统一为 ZeroTier。
-
-## 许可证与商标
-
-- 本项目沿用上游的 **GNU General Public License v2.0**，详见 [LICENSE](LICENSE)。二次分发时请保留许可证与版权声明。
-- ZeroTier 名称、图标及相关标识归 ZeroTier, Inc. 及原项目作者所有。
-- 本项目为非官方客户端，与 ZeroTier, Inc. 没有隶属关系。
-
-## 致谢
-
-- [ZeroTier, Inc.](https://www.zerotier.com/) 与 [ZeroTierOne](https://github.com/zerotier/ZeroTierOne)
+## 致谢与参考项目
+- [vnimy/ZeroTier-Android](https://github.com/vnimy/ZeroTier-Android)
 - [kaaass/ZerotierFix](https://github.com/kaaass/ZerotierFix)
-- Grant Limberg 及所有上游贡献者
-
-## 反馈
-
-欢迎通过 [GitHub Issues](https://github.com/vnimy/ZeroTier-Android/issues) 反馈问题。提交日志时请勿包含网络密钥、私钥或其它敏感信息。
+- [zerotier/ZeroTierOne](https://github.com/zerotier/ZeroTierOne)
+- [sinamics/ztnet](https://github.com/sinamics/ztnet)
+- [Axixi2233/psportal-console](https://github.com/Axixi2233/psportal-console) / [Axixi2233/psportal-esp32](https://github.com/Axixi2233/psportal-esp32)

@@ -1,10 +1,6 @@
 package com.vnimy.zerotier.ui;
 
-import android.Manifest;
-import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.preference.PreferenceManager;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
@@ -13,295 +9,147 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
-import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.RadioGroup;
 import android.widget.Toast;
 
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.core.content.ContextCompat;
+import androidx.annotation.NonNull;
 import androidx.fragment.app.Fragment;
-import androidx.viewpager.widget.ViewPager;
 
-import com.google.android.material.tabs.TabLayout;
-import com.journeyapps.barcodescanner.ScanContract;
-import com.journeyapps.barcodescanner.ScanIntentResult;
-import com.journeyapps.barcodescanner.ScanOptions;
-
-import com.vnimy.zerotier.ZeroTierApplication;
 import com.vnimy.zerotier.R;
+import com.vnimy.zerotier.ZeroTierApplication;
 import com.vnimy.zerotier.model.DaoSession;
 import com.vnimy.zerotier.model.DnsServer;
 import com.vnimy.zerotier.model.DnsServerDao;
 import com.vnimy.zerotier.model.Network;
 import com.vnimy.zerotier.model.NetworkConfig;
 import com.vnimy.zerotier.model.NetworkDao;
+import com.vnimy.zerotier.util.DatabaseUtils;
 import com.vnimy.zerotier.util.NetworkIdUtils;
 
 import org.apache.commons.validator.routines.InetAddressValidator;
-import org.greenrobot.eventbus.EventBus;
-import org.greenrobot.greendao.query.WhereCondition;
 
-import java.util.HashSet;
-import java.util.Set;
+import java.util.Locale;
 
-// TODO: clear up
-public class JoinNetworkFragment extends Fragment implements CustomDNSListener {
+/**
+ * 高级添加网络页面（移除摄像头/扫码依赖，默认仅虚拟网段路由、无 DNS 接管）。
+ * Modified for PS Portal edition (2027-01-01).
+ */
+public class JoinNetworkFragment extends Fragment {
     public static final String TAG = "JoinNetwork";
-    EventBus eventBus = EventBus.getDefault();
+
     private int mDNSMode = 0;
-    private TabLayout mDNSTabLayout;
-    private ViewPager mDNSViewSwitcher;
-    private String mDNSv4_1 = "";
-    private String mDNSv4_2 = "";
-    private String mDNSv6_1 = "";
-    private String mDNSv6_2 = "";
     private CheckBox mDefaultRouteCheckBox;
     private Button mJoinButton;
     private EditText mNetworkIdTextView;
-    private ActivityResultLauncher<ScanOptions> qrScanLauncher;
-    private ActivityResultLauncher<String> cameraPermissionLauncher;
+    private EditText etDnsV4_1;
+    private EditText etDnsV4_2;
+    private View customDnsBox;
 
-    @Override // androidx.fragment.app.Fragment
-    public void onCreate(Bundle bundle) {
-        super.onCreate(bundle);
-        this.qrScanLauncher = registerForActivityResult(new ScanContract(), this::onQrScanResult);
-        this.cameraPermissionLauncher = registerForActivityResult(
-                new ActivityResultContracts.RequestPermission(),
-                granted -> {
-                    if (granted) {
-                        startQrScan();
-                    } else {
-                        Toast.makeText(requireContext(),
-                                R.string.network_qr_need_camera, Toast.LENGTH_LONG).show();
-                    }
-                });
-    }
+    @Override
+    public View onCreateView(@NonNull LayoutInflater layoutInflater, ViewGroup viewGroup, Bundle bundle) {
+        View view = layoutInflater.inflate(R.layout.fragment_join_network, viewGroup, false);
 
-    @Override // androidx.fragment.app.Fragment
-    public void onResume() {
-        super.onResume();
-    }
+        this.mNetworkIdTextView = view.findViewById(R.id.join_network_edit_text);
+        this.mDefaultRouteCheckBox = view.findViewById(R.id.join_network_default_route);
+        this.mJoinButton = view.findViewById(R.id.button_join_network);
+        this.etDnsV4_1 = view.findViewById(R.id.et_dns_v4_1);
+        this.etDnsV4_2 = view.findViewById(R.id.et_dns_v4_2);
+        this.customDnsBox = view.findViewById(R.id.box_custom_dns_inputs);
 
-    @Override // androidx.fragment.app.Fragment
-    public void onActivityCreated(Bundle bundle) {
-        super.onActivityCreated(bundle);
-    }
+        this.mDefaultRouteCheckBox.setChecked(false);
+        this.mJoinButton.setEnabled(false);
 
-    @Override // androidx.fragment.app.Fragment
-    public View onCreateView(LayoutInflater layoutInflater, ViewGroup viewGroup, Bundle bundle) {
-        super.onCreateView(layoutInflater, viewGroup, bundle);
-        View inflate = layoutInflater.inflate(R.layout.fragment_join_network, viewGroup, false);
-        CheckBox checkBox = inflate.findViewById(R.id.join_network_default_route);
-        this.mDefaultRouteCheckBox = checkBox;
-        checkBox.setEnabled(false);
-        this.mDNSTabLayout = inflate.findViewById(R.id.dns_tab_layout);
-        this.mDNSViewSwitcher = inflate.findViewById(R.id.dns_view_pager);
-        this.mDNSViewSwitcher.setAdapter(new DNSPagerAdapter(inflate.getContext(), getParentFragmentManager(), this));
-        this.mDNSTabLayout.setupWithViewPager(this.mDNSViewSwitcher);
-        this.mDNSTabLayout.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
-            /* class com.zerotier.one.ui.JoinNetworkFragment.AnonymousClass1 */
-
-            @Override // com.google.android.material.tabs.TabLayout.BaseOnTabSelectedListener
-            public void onTabReselected(TabLayout.Tab tab) {
-            }
-
-            @Override // com.google.android.material.tabs.TabLayout.BaseOnTabSelectedListener
-            public void onTabUnselected(TabLayout.Tab tab) {
-            }
-
-            @Override // com.google.android.material.tabs.TabLayout.BaseOnTabSelectedListener
-            public void onTabSelected(TabLayout.Tab tab) {
-                Log.d(JoinNetworkFragment.TAG, "Tab " + tab.getPosition() + " Selected");
-                JoinNetworkFragment.this.mDNSMode = tab.getPosition();
-            }
-        });
-        Button scanButton = inflate.findViewById(R.id.button_scan_network_qr);
-        scanButton.setOnClickListener(view -> {
-            if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA)
-                    == PackageManager.PERMISSION_GRANTED) {
-                startQrScan();
+        RadioGroup rgDns = view.findViewById(R.id.rg_dns_mode);
+        rgDns.setOnCheckedChangeListener((group, checkedId) -> {
+            if (checkedId == R.id.rb_dns_network) {
+                this.mDNSMode = 1;
+                this.customDnsBox.setVisibility(View.GONE);
+            } else if (checkedId == R.id.rb_dns_custom) {
+                this.mDNSMode = 2;
+                this.customDnsBox.setVisibility(View.VISIBLE);
             } else {
-                this.cameraPermissionLauncher.launch(Manifest.permission.CAMERA);
+                this.mDNSMode = 0;
+                this.customDnsBox.setVisibility(View.GONE);
             }
         });
-        EditText editText = inflate.findViewById(R.id.join_network_edit_text);
-        this.mNetworkIdTextView = editText;
-        editText.addTextChangedListener(new TextValidator(this.mNetworkIdTextView) {
-            /* class com.zerotier.one.ui.JoinNetworkFragment.AnonymousClass2 */
 
-            @Override // com.zerotier.one.ui.JoinNetworkFragment.TextValidator
-            public void validate(EditText editText, String str) {
-                if (str.length() == 16) {
-                    JoinNetworkFragment.this.mJoinButton.setEnabled(true);
-                    JoinNetworkFragment.this.mDefaultRouteCheckBox.setEnabled(true);
-                    return;
-                }
-                JoinNetworkFragment.this.mJoinButton.setEnabled(false);
-                JoinNetworkFragment.this.mDefaultRouteCheckBox.setChecked(false);
-                JoinNetworkFragment.this.mDefaultRouteCheckBox.setEnabled(false);
+        this.mNetworkIdTextView.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
             }
-        });
-        this.mDefaultRouteCheckBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            /* class com.zerotier.one.ui.JoinNetworkFragment.AnonymousClass3 */
 
-            public void onCheckedChanged(CompoundButton compoundButton, boolean z) {
-                if (JoinNetworkFragment.this.mDefaultRouteCheckBox.isEnabled()) {
-                    String obj = JoinNetworkFragment.this.mNetworkIdTextView.getText().toString();
-                    SharedPreferences defaultSharedPreferences = PreferenceManager.getDefaultSharedPreferences(JoinNetworkFragment.this.getActivity());
-                    SharedPreferences.Editor edit = defaultSharedPreferences.edit();
-                    Set<String> stringSet = defaultSharedPreferences.getStringSet("default_route_enabled_networks", null);
-                    if (z) {
-                        if (stringSet == null) {
-                            HashSet hashSet = new HashSet();
-                            hashSet.add(obj);
-                            edit.putStringSet("default_route_enabled_networks", hashSet);
-                        } else if (!stringSet.contains(obj)) {
-                            HashSet hashSet2 = new HashSet(stringSet);
-                            hashSet2.add(obj);
-                            edit.putStringSet("default_route_enabled_networks", hashSet2);
-                        }
-                    } else if (stringSet != null && stringSet.contains(obj)) {
-                        HashSet hashSet3 = new HashSet(stringSet);
-                        hashSet3.remove(obj);
-                        edit.putStringSet("default_route_enabled_networks", hashSet3);
-                    }
-                    edit.apply();
-                }
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
             }
-        });
-        Button button = inflate.findViewById(R.id.button_join_network);
-        this.mJoinButton = button;
-        button.setEnabled(false);
-        this.mJoinButton.setOnClickListener(new View.OnClickListener() {
-            /* class com.zerotier.one.ui.JoinNetworkFragment.AnonymousClass4 */
 
-            public void onClick(View view) {
-                try {
-                    String obj = JoinNetworkFragment.this.mNetworkIdTextView.getText().toString();
-                    long hexStringToLong = NetworkIdUtils.hexStringToLong(obj);
-                    boolean isChecked = JoinNetworkFragment.this.mDefaultRouteCheckBox.isChecked();
-                    DaoSession daoSession = ((ZeroTierApplication) JoinNetworkFragment.this.getActivity().getApplication()).getDaoSession();
-                    NetworkDao networkDao = daoSession.getNetworkDao();
-                    if (!networkDao.queryBuilder().where(NetworkDao.Properties.NetworkId.eq(Long.valueOf(hexStringToLong)), new WhereCondition[0]).build().forCurrentThread().list().isEmpty()) {
-                        Log.e(JoinNetworkFragment.TAG, "Network already present");
-                        JoinNetworkFragment.this.getActivity().onBackPressed();
-                        return;
-                    }
-                    Log.d(JoinNetworkFragment.TAG, "Joining network " + JoinNetworkFragment.this.mNetworkIdTextView.getText().toString());
-                    Network network = new Network();
-                    network.setNetworkId(Long.valueOf(hexStringToLong));
-                    network.setNetworkIdStr(obj);
-                    NetworkConfig networkConfig = new NetworkConfig();
-                    networkConfig.setId(Long.valueOf(hexStringToLong));
-                    networkConfig.setRouteViaZeroTier(isChecked);
-                    networkConfig.setDnsMode(JoinNetworkFragment.this.mDNSMode);
-                    if (JoinNetworkFragment.this.mDNSMode == 2) {
-                        DnsServerDao dnsServerDao = daoSession.getDnsServerDao();
-                        daoSession.queryBuilder(DnsServer.class).where(DnsServerDao.Properties.NetworkId.eq(Long.valueOf(hexStringToLong)), new WhereCondition[0]).buildDelete().forCurrentThread().executeDeleteWithoutDetachingEntities();
-                        daoSession.clear();
-                        if (!JoinNetworkFragment.this.mDNSv4_1.isEmpty() && InetAddressValidator.getInstance().isValid(JoinNetworkFragment.this.mDNSv4_1)) {
-                            DnsServer dnsServer = new DnsServer();
-                            dnsServer.setNameserver(JoinNetworkFragment.this.mDNSv4_1);
-                            dnsServer.setNetworkId(Long.valueOf(hexStringToLong));
-                            dnsServerDao.insert(dnsServer);
-                        }
-                        if (!JoinNetworkFragment.this.mDNSv4_2.isEmpty() && InetAddressValidator.getInstance().isValid(JoinNetworkFragment.this.mDNSv4_2)) {
-                            DnsServer dnsServer2 = new DnsServer();
-                            dnsServer2.setNameserver(JoinNetworkFragment.this.mDNSv4_2);
-                            dnsServer2.setNetworkId(Long.valueOf(hexStringToLong));
-                            dnsServerDao.insert(dnsServer2);
-                        }
-                        if (!JoinNetworkFragment.this.mDNSv6_1.isEmpty() && InetAddressValidator.getInstance().isValid(JoinNetworkFragment.this.mDNSv6_1)) {
-                            DnsServer dnsServer3 = new DnsServer();
-                            dnsServer3.setNameserver(JoinNetworkFragment.this.mDNSv6_1);
-                            dnsServer3.setNetworkId(Long.valueOf(hexStringToLong));
-                            dnsServerDao.insert(dnsServer3);
-                        }
-                        if (!JoinNetworkFragment.this.mDNSv6_2.isEmpty() && InetAddressValidator.getInstance().isValid(JoinNetworkFragment.this.mDNSv6_2)) {
-                            DnsServer dnsServer4 = new DnsServer();
-                            dnsServer4.setNameserver(JoinNetworkFragment.this.mDNSv6_2);
-                            dnsServer4.setNetworkId(Long.valueOf(hexStringToLong));
-                            dnsServerDao.insert(dnsServer4);
-                        }
-                    } else {
-                        networkConfig.setUseCustomDNS(false);
-                    }
-                    daoSession.getNetworkConfigDao().insert(networkConfig);
-                    network.setNetworkConfigId(hexStringToLong);
-                    networkDao.insert(network);
-                    JoinNetworkFragment.this.getActivity().onBackPressed();
-                } catch (Throwable th) {
-                    JoinNetworkFragment.this.getActivity().onBackPressed();
-                    throw th;
-                }
+            @Override
+            public void afterTextChanged(Editable s) {
+                String text = s.toString().trim();
+                boolean valid = text.matches("[0-9a-fA-F]{16}");
+                mJoinButton.setEnabled(valid);
             }
         });
-        return inflate;
+
+        this.mJoinButton.setOnClickListener(v -> saveNetwork());
+        return view;
     }
 
-    private void startQrScan() {
-        ScanOptions options = new ScanOptions();
-        options.setDesiredBarcodeFormats(ScanOptions.QR_CODE);
-        options.setPrompt(getString(R.string.network_qr_prompt));
-        options.setBeepEnabled(false);
-        options.setOrientationLocked(false);
-        this.qrScanLauncher.launch(options);
-    }
-
-    private void onQrScanResult(ScanIntentResult result) {
-        if (result == null) {
+    private void saveNetwork() {
+        String idStr = this.mNetworkIdTextView.getText().toString().trim().toLowerCase(Locale.US);
+        if (!idStr.matches("[0-9a-f]{16}")) {
+            Toast.makeText(requireContext(), "请输入 16 位十六进制 Network ID", Toast.LENGTH_SHORT).show();
             return;
         }
-        String networkId = NetworkIdUtils.extractNetworkId(result.getContents());
-        if (networkId == null) {
-            Toast.makeText(requireContext(),
-                    R.string.network_qr_invalid, Toast.LENGTH_LONG).show();
-            return;
+        long nwid = NetworkIdUtils.hexStringToLong(idStr);
+        boolean routeViaZt = this.mDefaultRouteCheckBox.isChecked();
+
+        DatabaseUtils.writeLock.lock();
+        try {
+            DaoSession daoSession = ((ZeroTierApplication) requireActivity().getApplication()).getDaoSession();
+            NetworkDao networkDao = daoSession.getNetworkDao();
+            if (!networkDao.queryBuilder().where(NetworkDao.Properties.NetworkId.eq(nwid)).build().forCurrentThread().list().isEmpty()) {
+                Toast.makeText(requireContext(), "该网络已存在", Toast.LENGTH_SHORT).show();
+                requireActivity().finish();
+                return;
+            }
+            NetworkConfig networkConfig = new NetworkConfig();
+            networkConfig.setId(nwid);
+            networkConfig.setRouteViaZeroTier(routeViaZt);
+            networkConfig.setDnsMode(this.mDNSMode);
+            if (this.mDNSMode == 2) {
+                DnsServerDao dnsServerDao = daoSession.getDnsServerDao();
+                daoSession.queryBuilder(DnsServer.class)
+                        .where(DnsServerDao.Properties.NetworkId.eq(nwid))
+                        .buildDelete().forCurrentThread().executeDeleteWithoutDetachingEntities();
+                daoSession.clear();
+                insertDnsIfValid(dnsServerDao, nwid, this.etDnsV4_1.getText().toString().trim());
+                insertDnsIfValid(dnsServerDao, nwid, this.etDnsV4_2.getText().toString().trim());
+                networkConfig.setUseCustomDNS(true);
+            } else {
+                networkConfig.setUseCustomDNS(false);
+            }
+            daoSession.getNetworkConfigDao().insertOrReplace(networkConfig);
+
+            Network network = new Network();
+            network.setNetworkId(nwid);
+            network.setNetworkIdStr(idStr);
+            network.setNetworkConfigId(nwid);
+            networkDao.insert(network);
+            Log.i(TAG, "Saved network " + idStr + ", routeViaZt=" + routeViaZt + ", dnsMode=" + this.mDNSMode);
+            Toast.makeText(requireContext(), "已保存网络 " + idStr, Toast.LENGTH_SHORT).show();
+        } finally {
+            DatabaseUtils.writeLock.unlock();
         }
-        this.mNetworkIdTextView.setText(networkId);
-        this.mNetworkIdTextView.setSelection(networkId.length());
-        Toast.makeText(requireContext(),
-                getString(R.string.network_qr_recognized, networkId), Toast.LENGTH_SHORT).show();
+        requireActivity().finish();
     }
 
-    @Override // com.zerotier.one.ui.CustomDNSListener
-    public void setDNSv4_1(String str) {
-        this.mDNSv4_1 = str;
-    }
-
-    @Override // com.zerotier.one.ui.CustomDNSListener
-    public void setDNSv4_2(String str) {
-        this.mDNSv4_2 = str;
-    }
-
-    @Override // com.zerotier.one.ui.CustomDNSListener
-    public void setDNSv6_1(String str) {
-        this.mDNSv6_1 = str;
-    }
-
-    @Override // com.zerotier.one.ui.CustomDNSListener
-    public void setDNSv6_2(String str) {
-        this.mDNSv6_2 = str;
-    }
-
-    abstract class TextValidator implements TextWatcher {
-        private final EditText editText;
-
-        public TextValidator(EditText editText2) {
-            this.editText = editText2;
-        }
-
-        public final void beforeTextChanged(CharSequence charSequence, int i, int i2, int i3) {
-        }
-
-        public final void onTextChanged(CharSequence charSequence, int i, int i2, int i3) {
-        }
-
-        public abstract void validate(EditText editText2, String str);
-
-        public final void afterTextChanged(Editable editable) {
-            validate(this.editText, this.editText.getText().toString());
+    private void insertDnsIfValid(DnsServerDao dao, long nwid, String ip) {
+        if (!ip.isEmpty() && InetAddressValidator.getInstance().isValid(ip)) {
+            DnsServer server = new DnsServer();
+            server.setNameserver(ip);
+            server.setNetworkId(nwid);
+            dao.insert(server);
         }
     }
 }

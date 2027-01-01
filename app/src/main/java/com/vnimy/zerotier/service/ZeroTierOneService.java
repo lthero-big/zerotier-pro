@@ -4,17 +4,24 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.widget.Toast;
@@ -25,6 +32,7 @@ import androidx.core.content.ContextCompat;
 import com.zerotier.sdk.Event;
 import com.zerotier.sdk.EventListener;
 import com.zerotier.sdk.Node;
+import com.zerotier.sdk.NodeStatus;
 import com.zerotier.sdk.ResultCode;
 import com.zerotier.sdk.VirtualNetworkConfig;
 import com.zerotier.sdk.VirtualNetworkConfigListener;
@@ -49,6 +57,7 @@ import com.vnimy.zerotier.events.NodeStatusRequestEvent;
 import com.vnimy.zerotier.events.OrbitMoonEvent;
 import com.vnimy.zerotier.events.PeerInfoReplyEvent;
 import com.vnimy.zerotier.events.PeerInfoRequestEvent;
+import com.vnimy.zerotier.events.ServiceSnapshot;
 import com.vnimy.zerotier.events.StopEvent;
 import com.vnimy.zerotier.events.VPNErrorEvent;
 import com.vnimy.zerotier.events.VirtualNetworkConfigChangedEvent;
@@ -62,9 +71,10 @@ import com.vnimy.zerotier.model.type.DNSMode;
 import com.vnimy.zerotier.ui.NetworkListActivity;
 import com.vnimy.zerotier.util.Constants;
 import com.vnimy.zerotier.util.DatabaseUtils;
+import com.vnimy.zerotier.util.DiagnosticLogger;
 import com.vnimy.zerotier.util.InetAddressUtils;
-import com.vnimy.zerotier.util.PlanetSyncer;
 import com.vnimy.zerotier.util.NetworkInfoUtils;
+import com.vnimy.zerotier.util.PlanetSyncer;
 import com.vnimy.zerotier.util.StringUtils;
 
 import org.greenrobot.eventbus.EventBus;
@@ -73,6 +83,7 @@ import org.greenrobot.eventbus.ThreadMode;
 
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.net.BindException;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
@@ -81,13 +92,25 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-// TODO: clear up
+/**
+ * ZeroTier Android VPN 核心服务（PS Portal 适配加固版）。
+ *
+ * Modified for PS Portal edition (2027-01-01):
+ * - 异步执行 Planet 同步与 Node 初始化，避免主线程 NetworkOnMainThreadException / ANR
+ * - 增强 Wi-Fi 切换 / 休眠唤醒恢复（重建并重保护 UDP socket、更新 underlyingNetworks、立即唤醒后台任务）
+ * - 仅在网络授权成功（NETWORK_STATUS_OK）且获得分配 IP 后建立 TUN 并标记已连通，杜绝误报
+ * - 修复后台线程 Toast、startId==3 误判、以及 10 位 Node ID 补零格式化
+ */
 public class ZeroTierOneService extends VpnService implements Runnable, EventListener, VirtualNetworkConfigListener {
     public static final int MSG_JOIN_NETWORK = 1;
     public static final int MSG_LEAVE_NETWORK = 2;
@@ -97,380 +120,325 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
     private static final String TAG = "ZT1_Service";
     private static final int ZT_NOTIFICATION_TAG = 5919812;
 
-    /**
-     * 通知栏「断开」按钮发来的动作
-     */
     public static final String ACTION_DISCONNECT = "com.vnimy.zerotier.action.DISCONNECT";
 
-    /**
-     * 快捷设置磁贴使用的连接状态
-     */
     public static final int STATE_IDLE = 0;
     public static final int STATE_CONNECTING = 1;
     public static final int STATE_CONNECTED = 2;
 
     private static volatile int connectionState = STATE_IDLE;
+    private static volatile ServiceSnapshot latestSnapshot = ServiceSnapshot.idle(null, null);
 
     public static int getConnectionState() {
         return connectionState;
     }
 
+    public static ServiceSnapshot getLatestSnapshot() {
+        return latestSnapshot;
+    }
+
     private final IBinder mBinder = new ZeroTierBinder();
     private final DataStore dataStore = new DataStore(this);
     private final EventBus eventBus = EventBus.getDefault();
-    private final Map<Long, VirtualNetworkConfig> virtualNetworkConfigMap = new HashMap();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService startupExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "ZT1-Start"));
+    private final AtomicInteger sessionGeneration = new AtomicInteger(0);
+    private final Object backgroundWaitLock = new Object();
+    private final Map<Long, VirtualNetworkConfig> virtualNetworkConfigMap = new HashMap<>();
+
     FileInputStream in;
     FileOutputStream out;
-    DatagramSocket svrSocket;
+    volatile DatagramSocket svrSocket;
     ParcelFileDescriptor vpnSocket;
+
     private int bindCount = 0;
     private boolean disableIPv6 = false;
     private int mStartID = -1;
-    private long networkId = 0;
-    private long nextBackgroundTaskDeadline = 0;
-    private Node node;
+    private volatile long networkId = 0;
+    private volatile long nextBackgroundTaskDeadline = 0;
+    private volatile Node node;
+    private volatile String lastError = null;
+    private volatile String cachedNodeId = null;
+    private volatile boolean cachedNodeOnline = false;
+    private volatile String cachedCoreVersion = null;
+    private volatile long lastSocketRecoveryMs = 0L;
+    private volatile String appliedTunnelFingerprint = null;
+    private BroadcastReceiver wakeupReceiver = null;
+
     private NotificationManager notificationManager;
     private TunTapAdapter tunTapAdapter;
     private UdpCom udpCom;
     private Thread udpThread;
+    private Thread vpnThread;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
-    private final Set<android.net.Network> physicalNetworks = new HashSet<>();
-    private Thread v4MulticastScanner = new Thread() {
-        /* class com.zerotier.one.service.ZeroTierOneService.AnonymousClass1 */
-        List<String> subscriptions = new ArrayList<>();
-
-        @Override
-        public void run() {
-            Log.d(ZeroTierOneService.TAG, "IPv4 Multicast Scanner Thread Started.");
-            while (!isInterrupted()) {
-                try {
-                    List<String> groups = NetworkInfoUtils.listMulticastGroupOnInterface("tun0", false);
-
-                    ArrayList<String> arrayList2 = new ArrayList<>(this.subscriptions);
-                    ArrayList<String> arrayList3 = new ArrayList<>(groups);
-                    arrayList3.removeAll(arrayList2);
-                    for (String str : arrayList3) {
-                        try {
-                            byte[] hexStringToByteArray = StringUtils.hexStringToBytes(str);
-                            for (int i = 0; i < hexStringToByteArray.length / 2; i++) {
-                                byte b = hexStringToByteArray[i];
-                                hexStringToByteArray[i] = hexStringToByteArray[(hexStringToByteArray.length - i) - 1];
-                                hexStringToByteArray[(hexStringToByteArray.length - i) - 1] = b;
-                            }
-                            ResultCode multicastSubscribe = ZeroTierOneService.this.node.multicastSubscribe(ZeroTierOneService.this.networkId, TunTapAdapter.multicastAddressToMAC(InetAddress.getByAddress(hexStringToByteArray)));
-                            if (multicastSubscribe != ResultCode.RESULT_OK) {
-                                Log.e(ZeroTierOneService.TAG, "Error when calling multicastSubscribe: " + multicastSubscribe);
-                            }
-                        } catch (Exception e) {
-                            Log.e(ZeroTierOneService.TAG, e.toString(), e);
-                        }
-                    }
-                    arrayList2.removeAll(new ArrayList<>(groups));
-                    for (String str2 : arrayList2) {
-                        try {
-                            byte[] hexStringToByteArray2 = StringUtils.hexStringToBytes(str2);
-                            for (int i2 = 0; i2 < hexStringToByteArray2.length / 2; i2++) {
-                                byte b2 = hexStringToByteArray2[i2];
-                                hexStringToByteArray2[i2] = hexStringToByteArray2[(hexStringToByteArray2.length - i2) - 1];
-                                hexStringToByteArray2[(hexStringToByteArray2.length - i2) - 1] = b2;
-                            }
-                            ResultCode multicastUnsubscribe = ZeroTierOneService.this.node.multicastUnsubscribe(ZeroTierOneService.this.networkId, TunTapAdapter.multicastAddressToMAC(InetAddress.getByAddress(hexStringToByteArray2)));
-                            if (multicastUnsubscribe != ResultCode.RESULT_OK) {
-                                Log.e(ZeroTierOneService.TAG, "Error when calling multicastUnsubscribe: " + multicastUnsubscribe);
-                            }
-                        } catch (Exception e) {
-                            Log.e(ZeroTierOneService.TAG, e.toString(), e);
-                        }
-                    }
-                    this.subscriptions = groups;
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    Log.d(ZeroTierOneService.TAG, "V4 Multicast Scanner Thread Interrupted", e);
-                    break;
-                }
-            }
-            Log.d(ZeroTierOneService.TAG, "IPv4 Multicast Scanner Thread Ended.");
-        }
-    };
-    private Thread v6MulticastScanner = new Thread() {
-        /* class com.zerotier.one.service.ZeroTierOneService.AnonymousClass2 */
-        List<String> subscriptions = new ArrayList<>();
-
-        @Override
-        public void run() {
-            Log.d(ZeroTierOneService.TAG, "IPv6 Multicast Scanner Thread Started.");
-            while (!isInterrupted()) {
-                try {
-                    List<String> groups = NetworkInfoUtils.listMulticastGroupOnInterface("tun0", true);
-
-                    ArrayList<String> arrayList2 = new ArrayList<>(this.subscriptions);
-                    ArrayList<String> arrayList3 = new ArrayList<>(groups);
-                    arrayList3.removeAll(arrayList2);
-                    for (String str : arrayList3) {
-                        try {
-                            ResultCode multicastSubscribe = ZeroTierOneService.this.node.multicastSubscribe(ZeroTierOneService.this.networkId, TunTapAdapter.multicastAddressToMAC(InetAddress.getByAddress(StringUtils.hexStringToBytes(str))));
-                            if (multicastSubscribe != ResultCode.RESULT_OK) {
-                                Log.e(ZeroTierOneService.TAG, "Error when calling multicastSubscribe: " + multicastSubscribe);
-                            }
-                        } catch (Exception e) {
-                            Log.e(ZeroTierOneService.TAG, e.toString(), e);
-                        }
-                    }
-                    arrayList2.removeAll(new ArrayList<>(groups));
-                    for (String str2 : arrayList2) {
-                        try {
-                            ResultCode multicastUnsubscribe = ZeroTierOneService.this.node.multicastUnsubscribe(ZeroTierOneService.this.networkId, TunTapAdapter.multicastAddressToMAC(InetAddress.getByAddress(StringUtils.hexStringToBytes(str2))));
-                            if (multicastUnsubscribe != ResultCode.RESULT_OK) {
-                                Log.e(ZeroTierOneService.TAG, "Error when calling multicastUnsubscribe: " + multicastUnsubscribe);
-                            }
-                        } catch (Exception e) {
-                            Log.e(ZeroTierOneService.TAG, e.toString(), e);
-                        }
-                    }
-                    this.subscriptions = groups;
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    Log.d(ZeroTierOneService.TAG, "V6 Multicast Scanner Thread Interrupted", e);
-                    break;
-                }
-            }
-            Log.d(ZeroTierOneService.TAG, "IPv6 Multicast Scanner Thread Ended.");
-        }
-    };
-    private Thread vpnThread;
+    private final Set<android.net.Network> physicalNetworks = new LinkedHashSet<>();
 
     public VirtualNetworkConfig getVirtualNetworkConfig(long j) {
-        VirtualNetworkConfig virtualNetworkConfig;
         synchronized (this.virtualNetworkConfigMap) {
-            virtualNetworkConfig = this.virtualNetworkConfigMap.get(Long.valueOf(j));
+            return this.virtualNetworkConfigMap.get(j);
         }
-        return virtualNetworkConfig;
     }
 
     public VirtualNetworkConfig setVirtualNetworkConfig(long j, VirtualNetworkConfig virtualNetworkConfig) {
-        VirtualNetworkConfig put;
         synchronized (this.virtualNetworkConfigMap) {
-            put = this.virtualNetworkConfigMap.put(Long.valueOf(j), virtualNetworkConfig);
+            return this.virtualNetworkConfigMap.put(j, virtualNetworkConfig);
         }
-        return put;
     }
 
     public VirtualNetworkConfig clearVirtualNetworkConfig(long j) {
-        VirtualNetworkConfig remove;
         synchronized (this.virtualNetworkConfigMap) {
-            remove = this.virtualNetworkConfigMap.remove(Long.valueOf(j));
+            return this.virtualNetworkConfigMap.remove(j);
         }
-        return remove;
     }
 
-    private void logBindCount() {
-        Log.i(TAG, "Bind Count: " + this.bindCount);
-    }
-
+    @Override
     public IBinder onBind(Intent intent) {
         Log.d(TAG, "Bound by: " + getPackageManager().getNameForUid(Binder.getCallingUid()));
         this.bindCount++;
-        logBindCount();
         return this.mBinder;
     }
 
+    @Override
     public boolean onUnbind(Intent intent) {
         Log.d(TAG, "Unbound by: " + getPackageManager().getNameForUid(Binder.getCallingUid()));
         this.bindCount--;
-        logBindCount();
         return false;
     }
 
-    /* access modifiers changed from: protected */
-    public void setNextBackgroundTaskDeadline(long j) {
-        synchronized (this) {
+    protected void setNextBackgroundTaskDeadline(long j) {
+        synchronized (this.backgroundWaitLock) {
             this.nextBackgroundTaskDeadline = j;
+            this.backgroundWaitLock.notifyAll();
         }
     }
 
-    /**
-     * 启动 ZT 服务，连接至给定网络或最近连接的网络
-     */
+    private void wakeBackgroundTasks() {
+        setNextBackgroundTaskDeadline(0L);
+    }
+
+    private void showToastOnMain(String message, int duration) {
+        if (message == null || message.isEmpty()) {
+            return;
+        }
+        this.mainHandler.post(() -> Toast.makeText(getApplicationContext(), message, duration).show());
+    }
+
+    private void showToastOnMain(int resId, int duration) {
+        this.mainHandler.post(() -> Toast.makeText(getApplicationContext(), resId, duration).show());
+    }
+
+    private String formatNodeId(long address) {
+        return String.format(Locale.US, "%010x", address & 0xffffffffffL);
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        long networkId;
-        Log.d(TAG, "onStartCommand");
+        long targetNetworkId;
+        Log.d(TAG, "onStartCommand startId=" + startId);
         if (intent != null && ACTION_DISCONNECT.equals(intent.getAction())) {
-            // 通知栏「断开」按钮：走与系统撤销 VPN 权限相同的清理流程
-            Log.i(TAG, "Disconnect requested from notification");
+            DiagnosticLogger.info("VPN", "收到断开请求（通知栏/外部动作）");
             stopZeroTier();
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (startId == 3) {
-            Log.i(TAG, "Authorizing VPN");
-            return START_NOT_STICKY;
-        } else if (intent == null) {
-            Log.e(TAG, "NULL intent.  Cannot start");
+        if (intent == null) {
+            Log.e(TAG, "NULL intent. Cannot start");
             return START_NOT_STICKY;
         }
         this.mStartID = startId;
 
-        // 监听物理网络变化，切换 Wi-Fi / 蜂窝网络后重新保护套接字并恢复 UDP 线程
         registerNetworkMonitor();
-
-        // 注册事件总线监听器
+        registerWakeupReceiver();
         if (!this.eventBus.isRegistered(this)) {
             this.eventBus.register(this);
         }
 
-        // 确定待启动的网络 ID
         if (intent.hasExtra(ZT1_NETWORK_ID)) {
-            // Intent 中指定了目标网络，直接使用此 ID
-            networkId = intent.getLongExtra(ZT1_NETWORK_ID, 0);
+            targetNetworkId = intent.getLongExtra(ZT1_NETWORK_ID, 0);
         } else {
-            // 默认启用最近一次启动的网络
-            DatabaseUtils.readLock.lock();
-            try {
-                var daoSession = ((ZeroTierApplication) getApplication()).getDaoSession();
-                daoSession.clear();
-                var lastActivatedNetworks = daoSession.getNetworkDao().queryBuilder()
-                        .where(NetworkDao.Properties.LastActivated.eq(true))
-                        .list();
-                if (lastActivatedNetworks == null || lastActivatedNetworks.isEmpty()) {
-                    Log.e(TAG, "Couldn't find last activated connection");
-                    return START_NOT_STICKY;
-                } else if (lastActivatedNetworks.size() > 1) {
-                    Log.e(TAG, "Multiple networks marked as last connected: " + lastActivatedNetworks.size());
-                    for (Network network : lastActivatedNetworks) {
-                        Log.e(TAG, "ID: " + Long.toHexString(network.getNetworkId()));
-                    }
-                    throw new IllegalStateException("Database is inconsistent");
-                } else {
-                    networkId = lastActivatedNetworks.get(0).getNetworkId();
-                    Log.i(TAG, "Got Always On request for ZeroTier");
-                }
-            } finally {
-                DatabaseUtils.readLock.unlock();
-            }
+            targetNetworkId = findLastActivatedNetworkId();
         }
-        if (networkId == 0) {
+        if (targetNetworkId == 0) {
             Log.e(TAG, "Network ID not provided to service");
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        this.networkId = networkId;
 
-        // 检查当前的网络环境
         var preferences = PreferenceManager.getDefaultSharedPreferences(this);
         boolean useCellularData = preferences.getBoolean(Constants.PREF_NETWORK_USE_CELLULAR_DATA, false);
         this.disableIPv6 = preferences.getBoolean(Constants.PREF_NETWORK_DISABLE_IPV6, false);
         var currentNetworkInfo = NetworkInfoUtils.getNetworkInfoCurrentConnection(this);
 
         if (currentNetworkInfo == NetworkInfoUtils.CurrentConnection.CONNECTION_NONE) {
-            // 未连接网络
-            Toast.makeText(this, R.string.toast_no_network, Toast.LENGTH_SHORT).show();
+            this.lastError = getString(R.string.toast_no_network);
+            DiagnosticLogger.warn("VPN", "无可用网络连接，无法启动 ZeroTier");
+            publishSnapshot();
+            showToastOnMain(R.string.toast_no_network, Toast.LENGTH_SHORT);
             stopSelf(this.mStartID);
             return START_NOT_STICKY;
-        } else if (currentNetworkInfo == NetworkInfoUtils.CurrentConnection.CONNECTION_MOBILE &&
-                !useCellularData) {
-            // 使用移动网络，但未在设置中允许移动网络访问
-            Toast.makeText(this, R.string.toast_mobile_data, Toast.LENGTH_LONG).show();
+        } else if (currentNetworkInfo == NetworkInfoUtils.CurrentConnection.CONNECTION_MOBILE && !useCellularData) {
+            this.lastError = getString(R.string.toast_mobile_data);
+            DiagnosticLogger.warn("VPN", "当前为移动网络且未允许移动数据");
+            publishSnapshot();
+            showToastOnMain(R.string.toast_mobile_data, Toast.LENGTH_LONG);
             stopSelf(this.mStartID);
             return START_NOT_STICKY;
         }
 
-        // 启动 ZT 服务
+        // 先启动前台通知占位，防止后台/异步初始化期间被系统回收
+        startForegroundCompat(buildNotification(getString(R.string.status_connecting_short)));
+
+        this.networkId = targetNetworkId;
+        this.lastError = null;
         setConnectionState(STATE_CONNECTING);
-        synchronized (this) {
-            try {
-                // 创建本地 ZT 服务 Socket，监听本地端口
-                if (this.svrSocket == null) {
-                    this.svrSocket = new DatagramSocket(null);
-                    this.svrSocket.setReuseAddress(true);
-                    this.svrSocket.setSoTimeout(1000);
-                    this.svrSocket.bind(new InetSocketAddress(9994));
-                }
-                if (!protect(this.svrSocket)) {
-                    Log.e(TAG, "Error protecting UDP socket from feedback loop.");
-                }
+        publishSnapshot();
 
-                // 创建本地节点
-                if (this.node == null) {
-                    // 启动 core 之前同步行星服务器上的 planet。
-                    // 未配置行星服务器地址时这里直接返回 null，不触碰任何文件与开关。
-                    notifyPlanetSyncResult(PlanetSyncManager.syncBeforeStart(this));
+        final int gen = this.sessionGeneration.incrementAndGet();
+        final long nwid = targetNetworkId;
+        DiagnosticLogger.info("VPN", "准备启动 ZeroTier 服务，目标网络: " + com.zerotier.sdk.util.StringUtils.networkIdToString(nwid)
+                + "，Planet=" + (PlanetSyncManager.isUsingCustomPlanet(this) ? "自定义" : "官方"));
 
-                    this.udpCom = new UdpCom(this, this.svrSocket);
-                    this.tunTapAdapter = new TunTapAdapter(this, networkId);
-
-                    // 创建节点对象并初始化
-                    var dataStore = this.dataStore;
-                    this.node = new Node(System.currentTimeMillis());
-                    var result = this.node.init(dataStore, dataStore, this.udpCom, this, this.tunTapAdapter, this, null);
-
-                    if (result == ResultCode.RESULT_OK) {
-                        Log.d(TAG, "ZeroTierOne Node Initialized");
-                    } else {
-                        Log.e(TAG, "Error starting ZT1 Node: " + result);
-                        setConnectionState(STATE_IDLE);
-                        return START_NOT_STICKY;
-                    }
-                    this.onNodeStatusRequest(null);
-
-                    // 持久化当前节点信息
-                    long address = this.node.address();
-                    DatabaseUtils.writeLock.lock();
-                    try {
-                        var appNodeDao = ((ZeroTierApplication) getApplication())
-                                .getDaoSession().getAppNodeDao();
-                        var nodesList = appNodeDao.queryBuilder().build()
-                                .forCurrentThread().list();
-                        if (nodesList.isEmpty()) {
-                            var appNode = new AppNode();
-                            appNode.setNodeId(address);
-                            appNode.setNodeIdStr(String.format("%10x", address));
-                            appNodeDao.insert(appNode);
-                        } else {
-                            var appNode = nodesList.get(0);
-                            appNode.setNodeId(address);
-                            appNode.setNodeIdStr(String.format("%10x", address));
-                            appNodeDao.save(appNode);
-                        }
-                    } finally {
-                        DatabaseUtils.writeLock.unlock();
-                    }
-
-                    this.eventBus.post(new NodeIDEvent(address));
-                    this.udpCom.setNode(this.node);
-                    this.tunTapAdapter.setNode(this.node);
-
-                    // 启动 UDP 消息处理线程
-                    var thread = new Thread(this.udpCom, "UDP Communication Thread");
-                    this.udpThread = thread;
-                    thread.start();
-                }
-
-                // 创建并启动 VPN 服务线程
-                if (this.vpnThread == null) {
-                    var thread = new Thread(this, "ZeroTier Service Thread");
-                    this.vpnThread = thread;
-                    thread.start();
-                }
-
-                // 启动 UDP 消息处理线程
-                if (!this.udpThread.isAlive()) {
-                    this.udpThread.start();
-                }
-            } catch (Exception e) {
-                Log.e(TAG, e.toString(), e);
-                setConnectionState(STATE_IDLE);
-                return START_NOT_STICKY;
-            }
-        }
-        joinNetwork(networkId);
+        this.startupExecutor.execute(() -> startZeroTierAsync(gen, nwid));
         return START_STICKY;
     }
 
-    /**
-     * 行星服务器同步失败时提示用户，并说明当前回退到哪一份 planet
-     */
+    private long findLastActivatedNetworkId() {
+        DatabaseUtils.readLock.lock();
+        try {
+            var daoSession = ((ZeroTierApplication) getApplication()).getDaoSession();
+            daoSession.clear();
+            var lastActivatedNetworks = daoSession.getNetworkDao().queryBuilder()
+                    .where(NetworkDao.Properties.LastActivated.eq(true))
+                    .list();
+            if (lastActivatedNetworks == null || lastActivatedNetworks.isEmpty()) {
+                return 0L;
+            }
+            return lastActivatedNetworks.get(0).getNetworkId();
+        } finally {
+            DatabaseUtils.readLock.unlock();
+        }
+    }
+
+    private void startZeroTierAsync(int gen, long targetNetworkId) {
+        if (gen != this.sessionGeneration.get()) {
+            return;
+        }
+        synchronized (this) {
+            if (gen != this.sessionGeneration.get()) {
+                return;
+            }
+            try {
+                if (this.svrSocket == null || this.svrSocket.isClosed()) {
+                    this.svrSocket = createAndProtectUdpSocket();
+                } else if (!protect(this.svrSocket)) {
+                    DiagnosticLogger.warn("VPN", "UDP socket 重新 protect 失败，尝试重建");
+                    this.svrSocket = createAndProtectUdpSocket();
+                }
+
+                if (this.node == null) {
+                    // 后台线程执行 Planet 同步（未开启自动更新且已有有效文件时不会触发网络请求）
+                    notifyPlanetSyncResult(PlanetSyncManager.syncBeforeStart(this));
+
+                    this.udpCom = new UdpCom(this, this.svrSocket);
+                    this.tunTapAdapter = new TunTapAdapter(this, targetNetworkId);
+
+                    this.node = new Node(System.currentTimeMillis());
+                    var result = this.node.init(this.dataStore, this.dataStore, this.udpCom, this, this.tunTapAdapter, this, null);
+
+                    if (result != ResultCode.RESULT_OK) {
+                        this.lastError = "ZeroTier 核心初始化失败: " + result;
+                        DiagnosticLogger.error("CORE", this.lastError);
+                        this.node = null;
+                        setConnectionState(STATE_IDLE);
+                        publishSnapshot();
+                        this.eventBus.post(new VPNErrorEvent(this.lastError));
+                        stopSelf(this.mStartID);
+                        return;
+                    }
+
+                    long address = this.node.address();
+                    String nodeIdStr = formatNodeId(address);
+                    this.cachedNodeId = nodeIdStr;
+                    this.cachedCoreVersion = StringUtils.toString(this.node.getVersion());
+                    DiagnosticLogger.info("CORE", "ZeroTierOne 初始化成功，NodeID=" + nodeIdStr + ", Core=" + this.cachedCoreVersion
+                            + ", Planet=" + (PlanetSyncManager.isUsingCustomPlanet(this) ? "custom" : "official"));
+
+                    persistAppNode(address, nodeIdStr);
+                    this.eventBus.post(new NodeIDEvent(address));
+                    this.onNodeStatusRequest(null);
+
+                    this.udpCom.setNode(this.node);
+                    this.tunTapAdapter.setNode(this.node);
+
+                    var udpListenThread = new Thread(this.udpCom, "UDP Communication Thread");
+                    this.udpThread = udpListenThread;
+                    udpListenThread.start();
+                }
+
+                if (this.vpnThread == null || !this.vpnThread.isAlive()) {
+                    var bgThread = new Thread(this, "ZeroTier Service Thread");
+                    this.vpnThread = bgThread;
+                    bgThread.start();
+                }
+
+                if (this.udpThread != null && !this.udpThread.isAlive()) {
+                    var udpListenThread = new Thread(this.udpCom, "UDP Communication Thread");
+                    this.udpThread = udpListenThread;
+                    udpListenThread.start();
+                }
+            } catch (Exception e) {
+                this.lastError = "启动 ZeroTier 异常: " + e.getMessage();
+                DiagnosticLogger.error("VPN", this.lastError);
+                Log.e(TAG, "Failed to start ZeroTier", e);
+                setConnectionState(STATE_IDLE);
+                publishSnapshot();
+                this.eventBus.post(new VPNErrorEvent(this.lastError));
+                stopSelf(this.mStartID);
+                return;
+            }
+        }
+        joinNetwork(targetNetworkId);
+        publishSnapshot();
+    }
+
+    private DatagramSocket createAndProtectUdpSocket() throws Exception {
+        DatagramSocket socket = new DatagramSocket(null);
+        socket.setReuseAddress(true);
+        socket.setSoTimeout(1000);
+        try {
+            socket.bind(new InetSocketAddress(9994));
+        } catch (BindException e) {
+            DiagnosticLogger.warn("UDP", "端口 9994 被占用，回退至系统分配端口");
+            socket.bind(new InetSocketAddress(0));
+        }
+        if (!protect(socket)) {
+            DiagnosticLogger.warn("VPN", "protect(UDP socket) 返回 false");
+        }
+        return socket;
+    }
+
+    private void persistAppNode(long address, String nodeIdStr) {
+        DatabaseUtils.writeLock.lock();
+        try {
+            var appNodeDao = ((ZeroTierApplication) getApplication()).getDaoSession().getAppNodeDao();
+            var nodesList = appNodeDao.queryBuilder().build().forCurrentThread().list();
+            if (nodesList.isEmpty()) {
+                var appNode = new AppNode();
+                appNode.setNodeId(address);
+                appNode.setNodeIdStr(nodeIdStr);
+                appNodeDao.insert(appNode);
+            } else {
+                var appNode = nodesList.get(0);
+                appNode.setNodeId(address);
+                appNode.setNodeIdStr(nodeIdStr);
+                appNodeDao.save(appNode);
+            }
+        } finally {
+            DatabaseUtils.writeLock.unlock();
+        }
+    }
+
     private void notifyPlanetSyncResult(PlanetSyncer.Result result) {
         if (result == null || result.success) {
             return;
@@ -478,12 +446,9 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         Log.w(TAG, "Planet sync failed: " + result.message);
         String message = getString(R.string.planet_sync_fallback,
                 PlanetSyncManager.fallbackDescription(this));
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        showToastOnMain(message, Toast.LENGTH_LONG);
     }
 
-    /**
-     * 监听物理网络变化。用 NOT_VPN 约束，避免把本应用自己的 tun 接口当成物理网络。
-     */
     private void registerNetworkMonitor() {
         if (this.networkCallback != null) {
             return;
@@ -503,7 +468,7 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
                 synchronized (physicalNetworks) {
                     physicalNetworks.add(network);
                 }
-                onPhysicalNetworksChanged();
+                onPhysicalNetworksChanged("onAvailable");
             }
 
             @Override
@@ -511,13 +476,18 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
                 synchronized (physicalNetworks) {
                     physicalNetworks.remove(network);
                 }
-                onPhysicalNetworksChanged();
+                onPhysicalNetworksChanged("onLost");
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(android.net.Network network, LinkProperties linkProperties) {
+                onPhysicalNetworksChanged("onLinkPropertiesChanged");
             }
         };
         try {
             manager.registerNetworkCallback(request, callback);
             this.networkCallback = callback;
-            Log.i(TAG, "Network monitor registered");
+            DiagnosticLogger.info("NET", "已注册物理网络变化监听（支持 Wi-Fi 切换/断网重连）");
         } catch (Exception e) {
             Log.w(TAG, "Unable to register network callback", e);
         }
@@ -538,53 +508,165 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
     }
 
     /**
-     * 物理网络集合变化后：校验移动网络策略，重新保护 UDP 套接字，并在必要时拉起收包线程。
+     * 监听休眠唤醒 / 亮屏 / Doze 退出事件，快速恢复 UDP socket 保护并触发 ZeroTier 后台重握手。
      */
-    private void onPhysicalNetworksChanged() {
+    private void registerWakeupReceiver() {
+        if (this.wakeupReceiver != null) {
+            return;
+        }
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || node == null) {
+                    return;
+                }
+                String action = intent.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(action)
+                        || PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(action)) {
+                    DiagnosticLogger.info("NET", "检测到系统唤醒/亮屏 (" + action + ")，校验 UDP 链路并触发重连");
+                    if (svrSocket == null || svrSocket.isClosed() || !protect(svrSocket)) {
+                        requestSocketRecovery("休眠唤醒后重建 UDP socket");
+                    } else {
+                        ensureUdpThreadAlive();
+                        wakeBackgroundTasks();
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            filter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(receiver, filter);
+            }
+            this.wakeupReceiver = receiver;
+        } catch (Exception e) {
+            Log.w(TAG, "Unable to register wakeup receiver", e);
+        }
+    }
+
+    private void unregisterWakeupReceiver() {
+        if (this.wakeupReceiver != null) {
+            try {
+                unregisterReceiver(this.wakeupReceiver);
+            } catch (Exception ignored) {
+            }
+            this.wakeupReceiver = null;
+        }
+    }
+
+    private void onPhysicalNetworksChanged(String reason) {
         if (this.node == null || this.connectivityManager == null) {
-            // 尚未连接：启动时已经检查过网络环境
             return;
         }
         boolean hasCellular = false;
         boolean hasOther = false;
+        List<android.net.Network> snapshotNets;
         synchronized (this.physicalNetworks) {
-            for (android.net.Network network : this.physicalNetworks) {
-                var capabilities = this.connectivityManager.getNetworkCapabilities(network);
-                if (capabilities == null) {
-                    continue;
-                }
-                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                    hasCellular = true;
-                } else {
-                    // Wi-Fi / 以太网 / USB / 蓝牙等非蜂窝链路都算可用
-                    hasOther = true;
-                }
+            snapshotNets = new ArrayList<>(this.physicalNetworks);
+        }
+        for (android.net.Network network : snapshotNets) {
+            var capabilities = this.connectivityManager.getNetworkCapabilities(network);
+            if (capabilities == null) {
+                continue;
+            }
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                hasCellular = true;
+            } else {
+                hasOther = true;
             }
         }
+
         if (!hasCellular && !hasOther) {
-            Log.i(TAG, "Physical network lost, waiting for a new connection");
+            DiagnosticLogger.warn("NET", "物理网络已断开（" + reason + "），等待网络恢复自动重连");
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                try {
+                    setUnderlyingNetworks(null);
+                } catch (Exception ignored) {
+                }
+            }
+            publishSnapshot();
             return;
         }
+
         boolean useCellularData = PreferenceManager.getDefaultSharedPreferences(this)
                 .getBoolean(Constants.PREF_NETWORK_USE_CELLULAR_DATA, false);
         if (hasCellular && !hasOther && !useCellularData) {
-            // 与启动时的策略保持一致：只剩移动网络且未允许时断开
-            Log.i(TAG, "Only cellular network left and mobile data is disabled, stopping");
-            Toast.makeText(this, R.string.toast_mobile_data, Toast.LENGTH_LONG).show();
+            DiagnosticLogger.warn("NET", "仅剩移动网络且未启用移动数据，停止 ZeroTier");
+            showToastOnMain(R.string.toast_mobile_data, Toast.LENGTH_LONG);
             stopZeroTier();
             stopSelf();
             return;
         }
-        Log.i(TAG, "Physical network changed: cellular=" + hasCellular + ", other=" + hasOther);
-        if (this.svrSocket != null && !protect(this.svrSocket)) {
-            Log.w(TAG, "Error re-protecting UDP socket after network change");
+
+        DiagnosticLogger.info("NET", "物理网络变更（" + reason + "）：wifi/other=" + hasOther + ", cellular=" + hasCellular);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try {
+                setUnderlyingNetworks(snapshotNets.toArray(new android.net.Network[0]));
+            } catch (Exception e) {
+                Log.w(TAG, "setUnderlyingNetworks failed: " + e.getMessage());
+            }
+        }
+
+        // 网络切换后重建并保护 UDP Socket，确保不会卡死在旧接口/NAT 映射上
+        if ("onAvailable".equals(reason)) {
+            requestSocketRecovery("物理网络切换/恢复 (" + reason + ")");
+        } else if (this.svrSocket != null && !protect(this.svrSocket)) {
+            requestSocketRecovery("UDP socket protect 失效");
         }
         ensureUdpThreadAlive();
+        wakeBackgroundTasks();
     }
 
     /**
-     * 网络切换会让 UDP 收包线程因 SocketException 退出，这里重新拉起，避免节点从此收不到包。
+     * 安全轮换底层 UDP socket 并重新 protect，用于 Wi-Fi 切换 / 休眠唤醒后快速恢复连接。
      */
+    void requestSocketRecovery(String reason) {
+        long now = System.currentTimeMillis();
+        if (now - this.lastSocketRecoveryMs < 1500L) {
+            return;
+        }
+        this.lastSocketRecoveryMs = now;
+        synchronized (this) {
+            if (this.node == null || this.udpCom == null) {
+                return;
+            }
+            try {
+                DatagramSocket oldSocket = this.svrSocket;
+                DatagramSocket newSocket = new DatagramSocket(null);
+                newSocket.setReuseAddress(true);
+                newSocket.setSoTimeout(1000);
+                // 优先释放旧端口再尝试绑定 9994，避免端口冲突
+                if (oldSocket != null) {
+                    try {
+                        oldSocket.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                try {
+                    newSocket.bind(new InetSocketAddress(9994));
+                } catch (BindException e) {
+                    newSocket.bind(new InetSocketAddress(0));
+                }
+                if (!protect(newSocket)) {
+                    DiagnosticLogger.warn("UDP", "重建 socket 后 protect 返回 false");
+                }
+                this.svrSocket = newSocket;
+                this.udpCom.updateSocket(newSocket);
+                DiagnosticLogger.info("UDP", "已重建并保护 UDP socket（原因：" + reason + "，本地端口=" + newSocket.getLocalPort() + "）");
+                ensureUdpThreadAlive();
+                wakeBackgroundTasks();
+            } catch (Exception e) {
+                DiagnosticLogger.warn("UDP", "重建 UDP socket 失败: " + e.getMessage());
+            }
+        }
+    }
+
     private void ensureUdpThreadAlive() {
         if (this.node == null || this.udpCom == null) {
             return;
@@ -601,10 +683,43 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         thread.start();
     }
 
-    /**
-     * 以前台服务方式运行，避免息屏或切到后台后被系统回收。
-     * Android 12+ 在后台启动前台服务可能被拒，此时退回普通通知。
-     */
+    private Notification buildNotification(String statusText) {
+        if (this.notificationManager == null) {
+            this.notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        }
+        if (Build.VERSION.SDK_INT >= 26 && this.notificationManager != null) {
+            var channel = new NotificationChannel(
+                    Constants.CHANNEL_ID,
+                    getString(R.string.channel_name),
+                    NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription(getString(R.string.channel_description));
+            this.notificationManager.createNotificationChannel(channel);
+        }
+        int pendingIntentFlag = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 31) {
+            pendingIntentFlag |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        var pendingIntent = PendingIntent.getActivity(this, 0,
+                new Intent(this, NetworkListActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                | Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                pendingIntentFlag);
+        return new NotificationCompat.Builder(this, Constants.CHANNEL_ID)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(true)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(getString(R.string.app_name))
+                .setContentText(statusText)
+                .setColor(ContextCompat.getColor(getApplicationContext(), R.color.zerotier_orange))
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel,
+                        getString(R.string.notification_action_disconnect),
+                        PendingIntent.getService(this, 1,
+                                new Intent(this, ZeroTierOneService.class).setAction(ACTION_DISCONNECT),
+                                pendingIntentFlag))
+                .setContentIntent(pendingIntent)
+                .build();
+    }
+
     private void startForegroundCompat(Notification notification) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -614,16 +729,16 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
                 startForeground(ZT_NOTIFICATION_TAG, notification);
             }
         } catch (Exception e) {
-            Log.w(TAG, "startForeground failed, fallback to normal notification", e);
+            Log.w(TAG, "startForeground failed: " + e.getMessage());
             if (this.notificationManager != null) {
-                this.notificationManager.notify(ZT_NOTIFICATION_TAG, notification);
+                try {
+                    this.notificationManager.notify(ZT_NOTIFICATION_TAG, notification);
+                } catch (Exception ignored) {
+                }
             }
         }
     }
 
-    /**
-     * 更新连接状态并通知快捷设置磁贴刷新。
-     */
     private void setConnectionState(int state) {
         if (connectionState == state) {
             return;
@@ -631,67 +746,67 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         connectionState = state;
         Log.d(TAG, "Connection state changed to " + state);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            ZeroTierTileService.refreshTile(getApplicationContext());
+            try {
+                ZeroTierTileService.refreshTile(getApplicationContext());
+            } catch (Exception ignored) {
+            }
         }
     }
 
-    public void stopZeroTier() {
+    public synchronized void stopZeroTier() {
+        this.sessionGeneration.incrementAndGet();
+        unregisterWakeupReceiver();
         setConnectionState(STATE_IDLE);
+        this.cachedNodeOnline = false;
+        this.appliedTunnelFingerprint = null;
+        long oldNwid = this.networkId;
+        this.networkId = 0L;
+        if (oldNwid != 0L) {
+            clearVirtualNetworkConfig(oldNwid);
+        }
+
         if (this.svrSocket != null) {
-            this.svrSocket.close();
+            try {
+                this.svrSocket.close();
+            } catch (Exception ignored) {
+            }
             this.svrSocket = null;
         }
         if (this.udpThread != null && this.udpThread.isAlive()) {
             this.udpThread.interrupt();
             try {
-                this.udpThread.join();
+                this.udpThread.join(1000);
             } catch (InterruptedException ignored) {
             }
             this.udpThread = null;
         }
-        if (this.tunTapAdapter != null && this.tunTapAdapter.isRunning()) {
+        if (this.tunTapAdapter != null) {
             this.tunTapAdapter.interrupt();
-            try {
-                this.tunTapAdapter.join();
-            } catch (InterruptedException ignored) {
-            }
             this.tunTapAdapter = null;
         }
         if (this.vpnThread != null && this.vpnThread.isAlive()) {
             this.vpnThread.interrupt();
+            wakeBackgroundTasks();
             try {
-                this.vpnThread.join();
+                this.vpnThread.join(1000);
             } catch (InterruptedException ignored) {
             }
             this.vpnThread = null;
-        }
-        if (this.v4MulticastScanner != null) {
-            this.v4MulticastScanner.interrupt();
-            try {
-                this.v4MulticastScanner.join();
-            } catch (InterruptedException ignored) {
-            }
-            this.v4MulticastScanner = null;
-        }
-        if (this.v6MulticastScanner != null) {
-            this.v6MulticastScanner.interrupt();
-            try {
-                this.v6MulticastScanner.join();
-            } catch (InterruptedException ignored) {
-            }
-            this.v6MulticastScanner = null;
         }
         if (this.vpnSocket != null) {
             try {
                 this.vpnSocket.close();
             } catch (Exception e) {
-                Log.e(TAG, "Error closing VPN socket: " + e, e);
+                Log.e(TAG, "Error closing VPN socket: " + e.getMessage());
             }
             this.vpnSocket = null;
         }
         if (this.node != null) {
             this.eventBus.post(new NodeDestroyedEvent());
-            this.node.close();
+            try {
+                this.node.close();
+            } catch (Exception ignored) {
+            }
             this.node = null;
         }
         if (this.eventBus.isRegistered(this)) {
@@ -701,27 +816,19 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         if (this.notificationManager != null) {
             this.notificationManager.cancel(ZT_NOTIFICATION_TAG);
         }
-        if (!stopSelfResult(this.mStartID)) {
-            Log.e(TAG, "stopSelfResult() failed!");
+        publishSnapshot();
+        if (this.mStartID != -1) {
+            stopSelfResult(this.mStartID);
         }
     }
 
+    @Override
     public void onDestroy() {
         try {
             unregisterNetworkMonitor();
+            unregisterWakeupReceiver();
             stopZeroTier();
-            if (this.vpnSocket != null) {
-                try {
-                    this.vpnSocket.close();
-                } catch (Exception e) {
-                    Log.e(TAG, "Error closing VPN socket: " + e, e);
-                }
-                this.vpnSocket = null;
-            }
-            stopSelf(this.mStartID);
-            if (this.eventBus.isRegistered(this)) {
-                this.eventBus.unregister(this);
-            }
+            this.startupExecutor.shutdownNow();
         } catch (Exception e) {
             Log.e(TAG, e.toString(), e);
         } finally {
@@ -729,51 +836,62 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         }
     }
 
+    @Override
     public void onRevoke() {
+        DiagnosticLogger.warn("VPN", "系统撤销了 VPN 权限 (onRevoke)");
+        this.lastError = "系统已撤销 VPN 授权，请重新连接并授权";
         stopZeroTier();
-        if (this.vpnSocket != null) {
-            try {
-                this.vpnSocket.close();
-            } catch (Exception e) {
-                Log.e(TAG, "Error closing VPN socket: " + e, e);
-            }
-            this.vpnSocket = null;
-        }
-        stopSelf(this.mStartID);
-        if (this.eventBus.isRegistered(this)) {
-            this.eventBus.unregister(this);
-        }
+        stopSelf();
         super.onRevoke();
     }
 
+    @Override
     public void run() {
-        Log.d(TAG, "ZeroTierOne Service Started");
-        Log.d(TAG, "This Node Address: " + com.zerotier.sdk.util.StringUtils.addressToString(this.node.address()));
+        Log.d(TAG, "ZeroTierOne Service Thread Started");
         while (!Thread.interrupted()) {
             try {
-                // 在后台任务截止期前循环进行后台任务
-                var taskDeadline = this.nextBackgroundTaskDeadline;
+                Node currentNode = this.node;
+                if (currentNode == null) {
+                    break;
+                }
+                long taskDeadline;
+                synchronized (this.backgroundWaitLock) {
+                    taskDeadline = this.nextBackgroundTaskDeadline;
+                }
                 long currentTime = System.currentTimeMillis();
-                int cmp = Long.compare(taskDeadline, currentTime);
-                if (cmp <= 0) {
+                if (taskDeadline <= currentTime) {
                     long[] newDeadline = {0};
-                    var taskResult = this.node.processBackgroundTasks(currentTime, newDeadline);
-                    synchronized (this) {
-                        this.nextBackgroundTaskDeadline = newDeadline[0];
+                    var taskResult = currentNode.processBackgroundTasks(currentTime, newDeadline);
+                    synchronized (this.backgroundWaitLock) {
+                        // 仅在未被外部唤醒清零时更新截止时间
+                        if (this.nextBackgroundTaskDeadline == taskDeadline || this.nextBackgroundTaskDeadline <= currentTime) {
+                            this.nextBackgroundTaskDeadline = newDeadline[0];
+                        }
                     }
                     if (taskResult != ResultCode.RESULT_OK) {
-                        Log.e(TAG, "Error on processBackgroundTasks: " + taskResult.toString());
+                        this.lastError = "后台任务错误: " + taskResult;
+                        DiagnosticLogger.error("CORE", this.lastError);
                         shutdown();
+                        break;
                     }
                 }
-                Thread.sleep(cmp > 0 ? taskDeadline - currentTime : 100);
+                long waitMs;
+                synchronized (this.backgroundWaitLock) {
+                    long now = System.currentTimeMillis();
+                    waitMs = this.nextBackgroundTaskDeadline > now
+                            ? Math.min(this.nextBackgroundTaskDeadline - now, 500L)
+                            : 100L;
+                    if (waitMs > 0) {
+                        this.backgroundWaitLock.wait(waitMs);
+                    }
+                }
             } catch (InterruptedException ignored) {
                 break;
             } catch (Exception e) {
-                Log.e(TAG, e.toString(), e);
+                Log.e(TAG, "Service loop error", e);
             }
         }
-        Log.d(TAG, "ZeroTierOne Service Ended");
+        Log.d(TAG, "ZeroTierOne Service Thread Ended");
     }
 
     @Subscribe(threadMode = ThreadMode.POSTING)
@@ -783,105 +901,98 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
 
     @Subscribe(threadMode = ThreadMode.POSTING)
     public void onManualDisconnect(ManualDisconnectEvent manualDisconnectEvent) {
+        DiagnosticLogger.info("VPN", "用户手动断开连接");
         stopZeroTier();
     }
 
     @Subscribe(threadMode = ThreadMode.POSTING)
     public void onIsServiceRunningRequest(IsServiceRunningRequestEvent event) {
         this.eventBus.post(new IsServiceRunningReplyEvent(true));
+        publishSnapshot();
     }
 
-    /**
-     * 加入 ZT 网络
-     */
-    public void joinNetwork(long networkId) {
-        if (this.node == null) {
+    public void joinNetwork(long targetNetworkId) {
+        Node currentNode = this.node;
+        if (currentNode == null) {
             Log.e(TAG, "Can't join network if ZeroTier isn't running");
             return;
         }
-        // 连接到新网络
-        var result = this.node.join(networkId);
+        this.networkId = targetNetworkId;
+        var result = currentNode.join(targetNetworkId);
         if (result != ResultCode.RESULT_OK) {
+            this.lastError = "加入网络失败: " + result;
+            DiagnosticLogger.error("NET", this.lastError);
             this.eventBus.post(new ErrorEvent(result));
+            publishSnapshot();
             return;
         }
-        // 连接后事件
+        DiagnosticLogger.info("NET", "已发起加入网络: " + com.zerotier.sdk.util.StringUtils.networkIdToString(targetNetworkId));
         this.eventBus.post(new AfterJoinNetworkEvent());
+        wakeBackgroundTasks();
     }
 
-    /**
-     * 离开 ZT 网络
-     */
-    public void leaveNetwork(long networkId) {
-        if (this.node == null) {
-            Log.e(TAG, "Can't leave network if ZeroTier isn't running");
+    public void leaveNetwork(long targetNetworkId) {
+        Node currentNode = this.node;
+        if (currentNode == null) {
             return;
         }
-        var result = this.node.leave(networkId);
+        var result = currentNode.leave(targetNetworkId);
         if (result != ResultCode.RESULT_OK) {
             this.eventBus.post(new ErrorEvent(result));
             return;
         }
-        var networkConfigs = this.node.networkConfigs();
+        var networkConfigs = currentNode.networkConfigs();
         if (networkConfigs != null && networkConfigs.length != 0) {
             return;
         }
         stopZeroTier();
-        if (this.vpnSocket != null) {
-            try {
-                this.vpnSocket.close();
-            } catch (Exception e) {
-                Log.e(TAG, "Error closing VPN socket", e);
-            }
-            this.vpnSocket = null;
-        }
-        stopSelf(this.mStartID);
     }
 
     @Subscribe(threadMode = ThreadMode.BACKGROUND)
     public void onNetworkListRequest(NetworkListRequestEvent requestNetworkListEvent) {
-        VirtualNetworkConfig[] networks;
-        Node node2 = this.node;
-        if (node2 != null && (networks = node2.networkConfigs()) != null && networks.length > 0) {
-            this.eventBus.post(new NetworkListReplyEvent(networks));
+        Node currentNode = this.node;
+        if (currentNode != null) {
+            VirtualNetworkConfig[] networks = currentNode.networkConfigs();
+            if (networks != null && networks.length > 0) {
+                this.eventBus.post(new NetworkListReplyEvent(networks));
+            }
         }
+        publishSnapshot();
     }
 
-    /**
-     * 请求节点状态事件回调
-     *
-     * @param event 事件
-     */
     @Subscribe(threadMode = ThreadMode.BACKGROUND)
     public void onNodeStatusRequest(NodeStatusRequestEvent event) {
-        // 返回节点状态
-        if (this.node != null) {
-            this.eventBus.post(new NodeStatusEvent(this.node.status(), this.node.getVersion()));
+        Node currentNode = this.node;
+        if (currentNode != null) {
+            NodeStatus st = currentNode.status();
+            this.cachedNodeOnline = st != null && st.isOnline();
+            if (st != null && st.getAddress() != 0) {
+                this.cachedNodeId = formatNodeId(st.getAddress());
+            }
+            this.cachedCoreVersion = StringUtils.toString(currentNode.getVersion());
+            this.eventBus.post(new NodeStatusEvent(st, currentNode.getVersion()));
         }
+        publishSnapshot();
     }
 
-    /**
-     * 请求 Peer 信息事件回调
-     */
     @Subscribe(threadMode = ThreadMode.BACKGROUND)
     public void onRequestPeerInfo(PeerInfoRequestEvent event) {
-        if (this.node == null) {
+        Node currentNode = this.node;
+        if (currentNode == null) {
             this.eventBus.post(new PeerInfoReplyEvent(null));
             return;
         }
-        this.eventBus.post(new PeerInfoReplyEvent(this.node.peers()));
+        this.eventBus.post(new PeerInfoReplyEvent(currentNode.peers()));
     }
 
-    /**
-     * 请求网络配置事件回调
-     */
     @Subscribe(threadMode = ThreadMode.BACKGROUND)
     public void onVirtualNetworkConfigRequest(VirtualNetworkConfigRequestEvent event) {
-        if (this.node == null) {
+        Node currentNode = this.node;
+        if (currentNode == null) {
             this.eventBus.post(new VirtualNetworkConfigReplyEvent(null));
             return;
         }
-        var config = this.node.networkConfig(event.getNetworkId());
+        var config = currentNode.networkConfig(event.getNetworkId());
         this.eventBus.post(new VirtualNetworkConfigReplyEvent(config));
     }
 
@@ -890,12 +1001,35 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         boolean isChanged = event.isChanged();
         var network = event.getNetwork();
         var networkConfig = event.getVirtualNetworkConfig();
-        boolean configUpdated = isChanged && updateTunnelConfig(network);
-        boolean networkIsOk = networkConfig.getStatus() == VirtualNetworkStatus.NETWORK_STATUS_OK;
+        VirtualNetworkStatus status = networkConfig.getStatus();
 
-        if (configUpdated || !networkIsOk) {
-            this.eventBus.post(new VirtualNetworkConfigChangedEvent(networkConfig));
+        if (status == VirtualNetworkStatus.NETWORK_STATUS_OK) {
+            this.lastError = null;
+            boolean needTunnel = isChanged || this.vpnSocket == null;
+            if (needTunnel) {
+                updateTunnelConfig(network);
+            }
+        } else {
+            // 尚未授权或发生错误时，明确记录状态，不误报已连通
+            if (status == VirtualNetworkStatus.NETWORK_STATUS_ACCESS_DENIED) {
+                this.lastError = "等待控制器授权（请在 ZTNET / 控制台勾选授权节点 " + (this.cachedNodeId != null ? this.cachedNodeId : "") + "）";
+            } else if (status == VirtualNetworkStatus.NETWORK_STATUS_NOT_FOUND) {
+                this.lastError = "网络不存在（请检查 16 位 Network ID 及 Planet 配置是否一致）";
+            } else if (status == VirtualNetworkStatus.NETWORK_STATUS_PORT_ERROR) {
+                this.lastError = "网络端口错误 (PORT_ERROR)";
+            } else if (status == VirtualNetworkStatus.NETWORK_STATUS_CLIENT_TOO_OLD) {
+                this.lastError = "客户端版本过旧 (CLIENT_TOO_OLD)";
+            } else if (status == VirtualNetworkStatus.NETWORK_STATUS_AUTHENTICATION_REQUIRED) {
+                this.lastError = "需要认证 (AUTHENTICATION_REQUIRED)";
+            }
+            if (this.vpnSocket != null) {
+                closeTunnelOnly();
+            }
+            setConnectionState(STATE_CONNECTING);
         }
+
+        this.eventBus.post(new VirtualNetworkConfigChangedEvent(networkConfig));
+        publishSnapshot();
     }
 
     @Subscribe(threadMode = ThreadMode.ASYNC)
@@ -905,61 +1039,61 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
             return;
         }
         updateTunnelConfig(network);
+        publishSnapshot();
     }
 
-    /**
-     * Zerotier 事件回调
-     *
-     * @param event {@link Event} enum
-     */
     @Override
     public void onEvent(Event event) {
-        Log.d(TAG, "Event: " + event.toString());
-        // 更新节点状态
-        if (this.node.isInited()) {
-            this.eventBus.post(new NodeStatusEvent(this.node.status(), this.node.getVersion()));
+        Log.d(TAG, "Event: " + event);
+        DiagnosticLogger.info("CORE", "事件: " + event);
+        Node currentNode = this.node;
+        if (currentNode != null && currentNode.isInited()) {
+            NodeStatus st = currentNode.status();
+            this.cachedNodeOnline = st != null && st.isOnline();
+            if (st != null && st.getAddress() != 0) {
+                this.cachedNodeId = formatNodeId(st.getAddress());
+            }
+            this.cachedCoreVersion = StringUtils.toString(currentNode.getVersion());
+            this.eventBus.post(new NodeStatusEvent(st, currentNode.getVersion()));
+            publishSnapshot();
         }
     }
 
-    @Override // com.zerotier.sdk.EventListener
+    @Override
     public void onTrace(String str) {
         Log.d(TAG, "Trace: " + str);
     }
 
-    /**
-     * 当 ZT 网络配置发生更新
-     */
     @Override
-    public int onNetworkConfigurationUpdated(long networkId, VirtualNetworkConfigOperation op, VirtualNetworkConfig config) {
-        Log.i(TAG, "Virtual Network Config Operation: " + op);
+    public int onNetworkConfigurationUpdated(long nwid, VirtualNetworkConfigOperation op, VirtualNetworkConfig config) {
+        DiagnosticLogger.info("NET", "网络配置回调 op=" + op + ", status=" + (config != null ? config.getStatus() : "null")
+                + ", ips=" + (config != null && config.getAssignedAddresses() != null ? config.getAssignedAddresses().length : 0));
         DatabaseUtils.writeLock.lock();
         try {
-            // 查找网络 ID 对应的配置
             var networkDao = ((ZeroTierApplication) getApplication())
                     .getDaoSession()
                     .getNetworkDao();
             var matchedNetwork = networkDao.queryBuilder()
-                    .where(NetworkDao.Properties.NetworkId.eq(networkId))
+                    .where(NetworkDao.Properties.NetworkId.eq(nwid))
                     .list();
-            if (matchedNetwork.size() != 1) {
-                throw new IllegalStateException("Database is inconsistent");
+            if (matchedNetwork.isEmpty()) {
+                Log.w(TAG, "Network not found in DB: " + Long.toHexString(nwid));
+                return 0;
             }
             var network = matchedNetwork.get(0);
-            // 根据当前网络状态确定更改配置的行为
             switch (op) {
                 case VIRTUAL_NETWORK_CONFIG_OPERATION_UP:
-                    Log.d(TAG, "Network Type: " + config.getType() + " Network Status: " + config.getStatus() + " Network Name: " + config.getName() + " ");
-                    // 将网络配置的更新交给第一次 Update
+                    setVirtualNetworkConfigAndUpdateDatabase(network, config);
+                    publishSnapshot();
                     break;
                 case VIRTUAL_NETWORK_CONFIG_OPERATION_CONFIG_UPDATE:
-                    Log.i(TAG, "Network Config Update!");
                     boolean isChanged = setVirtualNetworkConfigAndUpdateDatabase(network, config);
                     this.eventBus.post(new NetworkReconfigureEvent(isChanged, network, config));
                     break;
                 case VIRTUAL_NETWORK_CONFIG_OPERATION_DOWN:
                 case VIRTUAL_NETWORK_CONFIG_OPERATION_DESTROY:
-                    Log.d(TAG, "Network Down!");
-                    clearVirtualNetworkConfig(networkId);
+                    clearVirtualNetworkConfig(nwid);
+                    publishSnapshot();
                     break;
             }
             return 0;
@@ -969,145 +1103,183 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
     }
 
     private boolean setVirtualNetworkConfigAndUpdateDatabase(Network network, VirtualNetworkConfig virtualNetworkConfig) {
-        if ((DatabaseUtils.writeLock instanceof ReentrantReadWriteLock.WriteLock) && !((ReentrantReadWriteLock.WriteLock) DatabaseUtils.writeLock).isHeldByCurrentThread()) {
+        if ((DatabaseUtils.writeLock instanceof ReentrantReadWriteLock.WriteLock)
+                && !((ReentrantReadWriteLock.WriteLock) DatabaseUtils.writeLock).isHeldByCurrentThread()) {
             throw new IllegalStateException("DatabaseUtils.writeLock not held");
         }
-        VirtualNetworkConfig virtualNetworkConfig2 = getVirtualNetworkConfig(network.getNetworkId());
+        VirtualNetworkConfig oldConfig = getVirtualNetworkConfig(network.getNetworkId());
         setVirtualNetworkConfig(network.getNetworkId(), virtualNetworkConfig);
         var networkName = virtualNetworkConfig.getName();
         if (networkName != null && !networkName.isEmpty()) {
             network.setNetworkName(networkName);
         }
         network.update();
-        return !virtualNetworkConfig.equals(virtualNetworkConfig2);
+        return !virtualNetworkConfig.equals(oldConfig);
     }
 
     protected void shutdown() {
         stopZeroTier();
+    }
+
+    private void closeTunnelOnly() {
+        this.appliedTunnelFingerprint = null;
+        if (this.tunTapAdapter != null && this.tunTapAdapter.isRunning()) {
+            this.tunTapAdapter.interrupt();
+        }
         if (this.vpnSocket != null) {
             try {
                 this.vpnSocket.close();
-            } catch (Exception e) {
-                Log.e(TAG, "Error closing VPN socket", e);
+            } catch (Exception ignored) {
             }
             this.vpnSocket = null;
         }
-        stopSelf(this.mStartID);
+        this.in = null;
+        this.out = null;
     }
 
-    private boolean updateTunnelConfig(Network network) {
-        long networkId = network.getNetworkId();
+    private String buildTunnelFingerprint(VirtualNetworkConfig vnc, com.vnimy.zerotier.model.NetworkConfig nc) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("mtu=").append(vnc.getMtu())
+                .append("|v6=").append(this.disableIPv6)
+                .append("|def=").append(nc != null && nc.getRouteViaZeroTier())
+                .append("|dnsMode=").append(nc != null ? nc.getDnsMode() : 0);
+        if (vnc.getAssignedAddresses() != null) {
+            for (var a : vnc.getAssignedAddresses()) {
+                if (a != null && a.getAddress() != null) {
+                    sb.append("|ip=").append(a.getAddress().getHostAddress()).append('/').append(a.getPort());
+                }
+            }
+        }
+        if (vnc.getRoutes() != null) {
+            for (var r : vnc.getRoutes()) {
+                if (r != null && r.getTarget() != null && r.getTarget().getAddress() != null) {
+                    sb.append("|rt=").append(r.getTarget().getAddress().getHostAddress())
+                            .append('/').append(r.getTarget().getPort());
+                    if (r.getVia() != null && r.getVia().getAddress() != null) {
+                        sb.append('>').append(r.getVia().getAddress().getHostAddress());
+                    }
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private synchronized boolean updateTunnelConfig(Network network) {
+        long targetNwid = network.getNetworkId();
         var networkConfig = network.getNetworkConfig();
-        var virtualNetworkConfig = getVirtualNetworkConfig(networkId);
-        if (virtualNetworkConfig == null) {
+        var virtualNetworkConfig = getVirtualNetworkConfig(targetNwid);
+        if (virtualNetworkConfig == null || this.tunTapAdapter == null || this.node == null) {
             return false;
+        }
+        if (virtualNetworkConfig.getStatus() != VirtualNetworkStatus.NETWORK_STATUS_OK) {
+            DiagnosticLogger.info("TUN", "网络尚未处于 OK 状态（" + virtualNetworkConfig.getStatus() + "），暂不创建 TUN");
+            return false;
+        }
+        var assignedAddresses = virtualNetworkConfig.getAssignedAddresses();
+        if (assignedAddresses == null || assignedAddresses.length == 0) {
+            DiagnosticLogger.warn("TUN", "网络状态为 OK 但尚未分配虚拟 IP，等待控制器分配后再建 TUN");
+            this.lastError = "已授权，但控制器尚未分配虚拟 IP";
+            setConnectionState(STATE_CONNECTING);
+            return false;
+        }
+
+        // 若 TUN 已建立且有效配置指纹未变，跳过重复重建，避免串流短时抖动
+        String fingerprint = buildTunnelFingerprint(virtualNetworkConfig, networkConfig);
+        if (this.vpnSocket != null && fingerprint.equals(this.appliedTunnelFingerprint)) {
+            Log.d(TAG, "TUN config unchanged, skipping rebuild");
+            return true;
         }
 
         // 重启 TUN TAP
         if (this.tunTapAdapter.isRunning()) {
             this.tunTapAdapter.interrupt();
-            try {
-                this.tunTapAdapter.join();
-            } catch (InterruptedException ignored) {
-            }
         }
         this.tunTapAdapter.clearRouteMap();
 
-        // 重启 VPN Socket
         if (this.vpnSocket != null) {
             try {
                 this.vpnSocket.close();
-                this.in.close();
-                this.out.close();
             } catch (Exception e) {
-                Log.e(TAG, "Error closing VPN socket: " + e, e);
+                Log.e(TAG, "Error closing VPN socket: " + e.getMessage());
             }
             this.vpnSocket = null;
             this.in = null;
             this.out = null;
         }
 
-        // 配置 VPN
-        Log.i(TAG, "Configuring VpnService.Builder");
+        DiagnosticLogger.info("TUN", "正在配置 VpnService.Builder，分配地址数=" + assignedAddresses.length);
         var builder = new VpnService.Builder();
-        var assignedAddresses = virtualNetworkConfig.getAssignedAddresses();
-        Log.i(TAG, "address length: " + assignedAddresses.length);
-        boolean isRouteViaZeroTier = networkConfig.getRouteViaZeroTier();
+        boolean isRouteViaZeroTier = networkConfig != null && networkConfig.getRouteViaZeroTier();
+        int addedAddressCount = 0;
 
-        // 遍历 ZT 网络中当前设备的 IP 地址，组播配置
         for (var vpnAddress : assignedAddresses) {
-            Log.d(TAG, "Adding VPN Address: " + vpnAddress.getAddress()
-                    + " Mac: " + com.zerotier.sdk.util.StringUtils.macAddressToString(virtualNetworkConfig.getMac()));
             byte[] rawAddress = vpnAddress.getAddress().getAddress();
-
             if (!this.disableIPv6 || !(vpnAddress.getAddress() instanceof Inet6Address)) {
                 var address = vpnAddress.getAddress();
-                var port = vpnAddress.getPort();
-                var route = InetAddressUtils.addressToRoute(address, port);
+                var prefixLen = vpnAddress.getPort();
+                var route = InetAddressUtils.addressToRoute(address, prefixLen);
                 if (route == null) {
-                    Log.e(TAG, "NULL route calculated!");
                     continue;
                 }
 
-                // 计算 VPN 地址相关的组播 MAC 与 ADI
                 long multicastGroup;
                 long multicastAdi;
                 if (rawAddress.length == 4) {
-                    // IPv4
                     multicastGroup = InetAddressUtils.BROADCAST_MAC_ADDRESS;
                     multicastAdi = ByteBuffer.wrap(rawAddress).getInt();
                 } else {
-                    // IPv6
                     multicastGroup = ByteBuffer.wrap(new byte[]{
                                     0, 0, 0x33, 0x33, (byte) 0xFF, rawAddress[13], rawAddress[14], rawAddress[15]})
                             .getLong();
                     multicastAdi = 0;
                 }
 
-                // 订阅组播并添加至 TUN TAP 路由
-                var result = this.node.multicastSubscribe(networkId, multicastGroup, multicastAdi);
-                if (result != ResultCode.RESULT_OK) {
-                    Log.e(TAG, "Error joining multicast group");
-                } else {
-                    Log.d(TAG, "Joined multicast group");
-                }
-                builder.addAddress(address, port);
-                builder.addRoute(route, port);
-                this.tunTapAdapter.addRouteAndNetwork(new Route(route, port), networkId);
+                this.node.multicastSubscribe(targetNwid, multicastGroup, multicastAdi);
+                builder.addAddress(address, prefixLen);
+                builder.addRoute(route, prefixLen);
+                this.tunTapAdapter.addRouteAndNetwork(new Route(route, prefixLen), targetNwid);
+                addedAddressCount++;
             }
         }
 
-        // 遍历网络的路由规则，将网络负责路由的地址路由至 VPN
+        if (addedAddressCount == 0) {
+            this.lastError = "未找到可用的虚拟 IP（若仅分配了 IPv6，请检查是否禁用了 IPv6）";
+            DiagnosticLogger.warn("TUN", this.lastError);
+            setConnectionState(STATE_CONNECTING);
+            return false;
+        }
+
+        // 默认仅添加 ZeroTier 授权的虚拟网段路由；仅在用户显式勾选全局路由时才接管 0.0.0.0/0 或 ::/0
         try {
             var v4Loopback = InetAddress.getByName("0.0.0.0");
             var v6Loopback = InetAddress.getByName("::");
-            if (virtualNetworkConfig.getRoutes().length > 0) {
+            if (virtualNetworkConfig.getRoutes() != null && virtualNetworkConfig.getRoutes().length > 0) {
                 for (var routeConfig : virtualNetworkConfig.getRoutes()) {
                     var target = routeConfig.getTarget();
                     var via = routeConfig.getVia();
                     var targetAddress = target.getAddress();
-                    var targetPort = target.getPort();
-                    var viaAddress = InetAddressUtils.addressToRoute(targetAddress, targetPort);
+                    var targetPrefix = target.getPort();
+                    var viaAddress = InetAddressUtils.addressToRoute(targetAddress, targetPrefix);
 
                     boolean isIPv6Route = (targetAddress instanceof Inet6Address) || (viaAddress instanceof Inet6Address);
                     boolean isDisabledV6Route = this.disableIPv6 && isIPv6Route;
-                    boolean shouldRouteToZerotier = viaAddress != null && (
-                            isRouteViaZeroTier
-                                    || (!viaAddress.equals(v4Loopback) && !viaAddress.equals(v6Loopback))
-                    );
+                    boolean isDefaultRoute = viaAddress != null && (viaAddress.equals(v4Loopback) || viaAddress.equals(v6Loopback));
+                    boolean shouldRouteToZerotier = viaAddress != null && (isRouteViaZeroTier || !isDefaultRoute);
                     if (!isDisabledV6Route && shouldRouteToZerotier) {
-                        builder.addRoute(viaAddress, targetPort);
-                        Route route = new Route(viaAddress, targetPort);
+                        builder.addRoute(viaAddress, targetPrefix);
+                        Route route = new Route(viaAddress, targetPrefix);
                         if (via != null) {
                             route.setGateway(via.getAddress());
                         }
-                        this.tunTapAdapter.addRouteAndNetwork(route, networkId);
+                        this.tunTapAdapter.addRouteAndNetwork(route, targetNwid);
                     }
                 }
             }
             builder.addRoute(InetAddress.getByName("224.0.0.0"), 4);
         } catch (Exception e) {
-            this.eventBus.post(new VPNErrorEvent(e.getLocalizedMessage()));
+            this.lastError = "配置路由失败: " + e.getLocalizedMessage();
+            DiagnosticLogger.error("TUN", this.lastError);
+            this.eventBus.post(new VPNErrorEvent(this.lastError));
             setConnectionState(STATE_IDLE);
             return false;
         }
@@ -1117,108 +1289,89 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
         }
         addDNSServers(builder, network);
 
-        // 配置 MTU
         int mtu = virtualNetworkConfig.getMtu();
-        Log.i(TAG, "MTU from Network Config: " + mtu);
-        if (mtu == 0) {
+        if (mtu <= 0) {
             mtu = 2800;
         }
-        Log.i(TAG, "MTU Set: " + mtu);
         builder.setMtu(mtu);
-
         builder.setSession(Constants.VPN_SESSION_NAME);
 
-        // 设置部分 APP 不经过 VPN
+        // 仅在目标应用已安装时调用 addDisallowedApplication，避免 Portal 上无 Google Play 引发异常日志
         if (!isRouteViaZeroTier && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             for (var app : DISALLOWED_APPS) {
-                try {
-                    builder.addDisallowedApplication(app);
-                } catch (Exception e3) {
-                    Log.e(TAG, "Cannot disallow app", e3);
+                if (isPackageInstalled(app)) {
+                    try {
+                        builder.addDisallowedApplication(app);
+                    } catch (Exception e3) {
+                        Log.w(TAG, "Cannot disallow app " + app, e3);
+                    }
                 }
             }
         }
 
-        // 建立 VPN 连接
-        this.vpnSocket = builder.establish();
-        if (this.vpnSocket == null) {
-            this.eventBus.post(new VPNErrorEvent(getString(R.string.toast_vpn_application_not_prepared)));
+        try {
+            this.vpnSocket = builder.establish();
+        } catch (Exception e) {
+            this.lastError = "建立 TUN 接口失败: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+            DiagnosticLogger.error("TUN", this.lastError);
+            this.eventBus.post(new VPNErrorEvent(this.lastError));
             setConnectionState(STATE_IDLE);
             return false;
         }
+
+        if (this.vpnSocket == null) {
+            this.lastError = getString(R.string.toast_vpn_application_not_prepared);
+            DiagnosticLogger.error("TUN", "VpnService.Builder.establish() 返回 null（未授予系统 VPN 权限或被撤销）");
+            this.eventBus.post(new VPNErrorEvent(this.lastError));
+            setConnectionState(STATE_IDLE);
+            return false;
+        }
+
         this.in = new FileInputStream(this.vpnSocket.getFileDescriptor());
         this.out = new FileOutputStream(this.vpnSocket.getFileDescriptor());
         this.tunTapAdapter.setVpnSocket(this.vpnSocket);
         this.tunTapAdapter.setFileStreams(this.in, this.out);
         this.tunTapAdapter.startThreads();
 
-        // 状态栏提示
-        if (this.notificationManager == null) {
-            this.notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        }
-        if (Build.VERSION.SDK_INT >= 26) {
-            String channelName = getString(R.string.channel_name);
-            String description = getString(R.string.channel_description);
-            var channel = new NotificationChannel(
-                    Constants.CHANNEL_ID, channelName, NotificationManager.IMPORTANCE_HIGH);
-            channel.setDescription(description);
-            this.notificationManager.createNotificationChannel(channel);
-        }
-        int pendingIntentFlag = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= 31) {
-            pendingIntentFlag |= PendingIntent.FLAG_IMMUTABLE;
-        }
-        var pendingIntent =
-                PendingIntent.getActivity(this, 0,
-                        new Intent(this, NetworkListActivity.class)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                        | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                        , pendingIntentFlag);
         String networkName = network.getNetworkName();
         if (networkName == null || networkName.trim().isEmpty()) {
-            networkName = getString(R.string.empty_network_name);
+            networkName = com.zerotier.sdk.util.StringUtils.networkIdToString(targetNwid);
         }
-        var notification = new NotificationCompat.Builder(this, Constants.CHANNEL_ID)
-                .setPriority(1)
-                .setOngoing(true)
-                .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle(getString(R.string.notification_title_connected))
-                .setContentText(getString(R.string.notification_text_connected, networkName))
-                .setColor(ContextCompat.getColor(getApplicationContext(), R.color.zerotier_orange))
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel,
-                        getString(R.string.notification_action_disconnect),
-                        PendingIntent.getService(this, 1,
-                                new Intent(this, ZeroTierOneService.class).setAction(ACTION_DISCONNECT),
-                                pendingIntentFlag))
-                .setContentIntent(pendingIntent).build();
-        // 以前台服务运行，避免息屏或切到后台后被系统回收
-        startForegroundCompat(notification);
+        startForegroundCompat(buildNotification(getString(R.string.notification_text_connected, networkName)));
+        this.appliedTunnelFingerprint = fingerprint;
+        this.lastError = null;
         setConnectionState(STATE_CONNECTED);
-        Log.i(TAG, "ZeroTier One Connected");
-
-        // 旧版本 Android 多播处理
-        if (Build.VERSION.SDK_INT < 29) {
-            if (this.v4MulticastScanner != null && !this.v4MulticastScanner.isAlive()) {
-                this.v4MulticastScanner.start();
-            }
-            if (!this.disableIPv6 && this.v6MulticastScanner != null && !this.v6MulticastScanner.isAlive()) {
-                this.v6MulticastScanner.start();
-            }
-        }
+        DiagnosticLogger.info("TUN", "TUN 隧道建立成功（MTU=" + mtu + ", 全局路由=" + isRouteViaZeroTier + "）");
+        publishSnapshot();
         return true;
+    }
+
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
     }
 
     private void addDNSServers(VpnService.Builder builder, Network network) {
         var networkConfig = network.getNetworkConfig();
+        if (networkConfig == null) {
+            return;
+        }
         var virtualNetworkConfig = getVirtualNetworkConfig(network.getNetworkId());
         var dnsMode = DNSMode.fromInt(networkConfig.getDnsMode());
 
         switch (dnsMode) {
             case NETWORK_DNS:
-                if (virtualNetworkConfig.getDns() == null) {
+                if (virtualNetworkConfig == null || virtualNetworkConfig.getDns() == null) {
                     return;
                 }
-                builder.addSearchDomain(virtualNetworkConfig.getDns().getDomain());
+                String domain = virtualNetworkConfig.getDns().getDomain();
+                if (domain != null && !domain.isEmpty()) {
+                    builder.addSearchDomain(domain);
+                }
                 for (var inetSocketAddress : virtualNetworkConfig.getDns().getServers()) {
                     InetAddress address = inetSocketAddress.getAddress();
                     if (address instanceof Inet4Address) {
@@ -1238,54 +1391,90 @@ public class ZeroTierOneService extends VpnService implements Runnable, EventLis
                             builder.addDnsServer(byName);
                         }
                     } catch (Exception e) {
-                        Log.e(TAG, "Exception parsing DNS server: " + e, e);
+                        Log.e(TAG, "Exception parsing DNS server: " + e.getMessage());
                     }
                 }
                 break;
+            case NO_DNS:
             default:
                 break;
         }
     }
 
-    /**
-     * 入轨事件
-     */
+    private void publishSnapshot() {
+        long activeNwid = this.networkId;
+        VirtualNetworkConfig vnc = activeNwid != 0 ? getVirtualNetworkConfig(activeNwid) : null;
+        List<String> ips = new ArrayList<>();
+        List<String> routes = new ArrayList<>();
+        if (vnc != null) {
+            if (vnc.getAssignedAddresses() != null) {
+                for (var addr : vnc.getAssignedAddresses()) {
+                    if (addr != null && addr.getAddress() != null) {
+                        if (this.disableIPv6 && addr.getAddress() instanceof Inet6Address) {
+                            continue;
+                        }
+                        ips.add(addr.getAddress().getHostAddress() + "/" + addr.getPort());
+                    }
+                }
+            }
+            if (vnc.getRoutes() != null) {
+                for (var r : vnc.getRoutes()) {
+                    if (r != null && r.getTarget() != null && r.getTarget().getAddress() != null) {
+                        String s = r.getTarget().getAddress().getHostAddress() + "/" + r.getTarget().getPort();
+                        if (r.getVia() != null && r.getVia().getAddress() != null) {
+                            s += " -> " + r.getVia().getAddress().getHostAddress();
+                        }
+                        routes.add(s);
+                    }
+                }
+            }
+        }
+        String nodeId = this.cachedNodeId;
+        if (nodeId == null) {
+            nodeId = DataStore.readPersistedNodeId(this);
+        }
+        ServiceSnapshot snap = new ServiceSnapshot(
+                connectionState,
+                activeNwid,
+                nodeId,
+                this.cachedNodeOnline,
+                this.cachedCoreVersion,
+                vnc != null ? vnc.getStatus() : null,
+                vnc != null ? vnc.getName() : null,
+                this.vpnSocket != null,
+                ips,
+                routes,
+                this.lastError,
+                System.currentTimeMillis()
+        );
+        latestSnapshot = snap;
+        this.eventBus.post(snap);
+    }
+
     @Subscribe
     public void onOrbitMoonEvent(OrbitMoonEvent event) {
-        if (this.node == null) {
-            Log.e(TAG, "Can't orbit network if ZeroTier isn't running");
+        if (this.node == null || event.getMoonOrbits() == null) {
             return;
         }
-        // 入轨
         for (MoonOrbit moonOrbit : event.getMoonOrbits()) {
-            Log.i(TAG, "Orbiting moon: " + Long.toHexString(moonOrbit.getMoonWorldId()));
+            DiagnosticLogger.info("MOON", "入轨 Moon: " + Long.toHexString(moonOrbit.getMoonWorldId()));
             this.orbitNetwork(moonOrbit.getMoonWorldId(), moonOrbit.getMoonSeed());
         }
     }
 
-    /**
-     * 当前网络入轨 Moon
-     *
-     * @param moonWorldId Moon 节点地址
-     * @param moonSeed    Moon 种子节点地址
-     */
     public void orbitNetwork(Long moonWorldId, Long moonSeed) {
-        if (this.node == null) {
-            Log.e(TAG, "Can't orbit network if ZeroTier isn't running");
+        Node currentNode = this.node;
+        if (currentNode == null) {
             return;
         }
-        // 入轨
-        ResultCode result = this.node.orbit(moonWorldId, moonSeed);
+        ResultCode result = currentNode.orbit(moonWorldId, moonSeed);
         if (result != ResultCode.RESULT_OK) {
-            Log.e(TAG, "Failed to orbit " + Long.toHexString(moonWorldId));
+            DiagnosticLogger.warn("MOON", "入轨失败 " + Long.toHexString(moonWorldId) + ": " + result);
             this.eventBus.post(new ErrorEvent(result));
         }
     }
 
     public class ZeroTierBinder extends Binder {
-        public ZeroTierBinder() {
-        }
-
         public ZeroTierOneService getService() {
             return ZeroTierOneService.this;
         }

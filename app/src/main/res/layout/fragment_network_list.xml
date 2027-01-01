@@ -1,100 +1,610 @@
 <?xml version="1.0" encoding="utf-8"?>
-<androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/network_list_fragment"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="@color/portal_bg">
 
-    <RelativeLayout
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="match_parent">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-        <androidx.recyclerview.widget.RecyclerView xmlns:tools="http://schemas.android.com/tools"
-            android:id="@+id/joined_networks_list"
-            android:name="com.vnimy.zerotier.ui.NetworkListFragment"
+        <!-- 固定顶部导航栏：无任何右上角三点菜单 / PopupWindow -->
+        <LinearLayout
+            android:id="@+id/portal_top_bar"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_above="@+id/status_bar"
-            android:layout_alignParentTop="true"
-            android:clipToPadding="false"
-            android:paddingBottom="80dp"
-            app:layoutManager="LinearLayoutManager"
-            tools:context=".ui.NetworkListFragment"
-            tools:listitem="@layout/list_item_network" />
-
-        <RelativeLayout xmlns:tools="http://schemas.android.com/tools"
-            android:id="@+id/no_data"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_above="@+id/status_bar"
-            android:layout_alignParentTop="true">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_centerInParent="true"
-                android:text="@string/click_to_add_network"
-                android:textColor="?attr/lightGreyText"
-                android:textSize="36sp" />
-        </RelativeLayout>
-
-        <RelativeLayout
-            android:id="@+id/status_bar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_alignParentBottom="true"
-            android:layout_gravity="bottom"
-            android:background="@color/black"
+            android:layout_height="62dp"
+            android:background="@color/portal_surface"
+            android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:padding="5dp">
+            android:paddingStart="18dp"
+            android:paddingEnd="18dp">
 
             <TextView
-                android:id="@+id/node_id"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:gravity="center"
-                android:padding="5dp"
-                android:text=""
-                android:textColor="?attr/lightGreyText" />
+                android:text="@string/app_name"
+                android:textColor="@color/portal_accent"
+                android:textSize="21sp"
+                android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/node_status"
+                android:id="@+id/badge_planet_mode"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:layout_toEndOf="@+id/node_id"
-                android:padding="5dp"
-                android:text="@string/status_offline"
-                android:textColor="?attr/lightGreyText" />
+                android:layout_marginStart="12dp"
+                android:background="@drawable/bg_portal_badge"
+                android:paddingStart="10dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="4dp"
+                android:text="@string/planet_mode_official"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <Button
+                android:id="@+id/btn_nav_planet"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_portal_button_primary"
+                android:focusable="true"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:text="@string/portal_btn_planet"
+                android:textAllCaps="false"
+                android:textColor="@color/black"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btn_nav_peers"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_portal_button_secondary"
+                android:focusable="true"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="@string/portal_btn_peers"
+                android:textAllCaps="false"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_nav_moon"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_portal_button_secondary"
+                android:focusable="true"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="@string/portal_btn_moon"
+                android:textAllCaps="false"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_nav_diagnostics"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_portal_button_secondary"
+                android:focusable="true"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="@string/portal_btn_diag"
+                android:textAllCaps="false"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btn_nav_settings"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_portal_button_secondary"
+                android:focusable="true"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="@string/portal_btn_settings"
+                android:textAllCaps="false"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/portal_border" />
+
+        <!-- 1920x1080 横屏双栏主体 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:orientation="horizontal"
+            android:padding="16dp">
+
+            <!-- 左栏：真实节点/VPN 状态 + 快速输入 16 位 Network ID -->
+            <ScrollView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginEnd="14dp"
+                android:layout_weight="42"
+                android:fillViewport="true">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <!-- 状态总览卡片 -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_portal_card"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="实时连接状态"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tv_connection_badge"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:background="@drawable/bg_portal_badge"
+                                android:paddingStart="10dp"
+                                android:paddingTop="3dp"
+                                android:paddingEnd="10dp"
+                                android:paddingBottom="3dp"
+                                android:text="未连接"
+                                android:textColor="@color/portal_status_idle"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <View
+                            android:layout_width="match_parent"
+                            android:layout_height="1dp"
+                            android:layout_marginTop="10dp"
+                            android:layout_marginBottom="10dp"
+                            android:background="@color/portal_border" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="本机节点 ID"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/node_id"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:fontFamily="monospace"
+                                android:text="首次连接后生成"
+                                android:textColor="@color/portal_accent"
+                                android:textSize="14sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="节点 / 核心"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/node_status"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/status_offline"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/client_version"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:fontFamily="monospace"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="Planet 来源"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/tv_planet_summary"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="官方默认 Planet"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="当前网络"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/tv_active_network"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:fontFamily="monospace"
+                                android:text="--"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="授权与隧道"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/tv_auth_tunnel_status"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="未启动 VPN"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="96dp"
+                                android:layout_height="wrap_content"
+                                android:text="分配虚拟 IP"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="13sp" />
+
+                            <TextView
+                                android:id="@+id/tv_assigned_ips"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:fontFamily="monospace"
+                                android:text="--"
+                                android:textColor="@color/portal_status_ok"
+                                android:textSize="13sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/tv_error_banner"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:background="@drawable/bg_portal_button_danger"
+                            android:padding="10dp"
+                            android:textColor="#FFD5DA"
+                            android:textSize="12sp"
+                            android:visibility="gone" />
+                    </LinearLayout>
+
+                    <!-- 快速加入网络卡片（P0：主页面直接输入 16 位 Network ID） -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/bg_portal_card"
+                        android:orientation="vertical"
+                        android:padding="14dp">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="加入 ZeroTier 网络"
+                            android:textColor="@color/portal_text_primary"
+                            android:textSize="15sp"
+                            android:textStyle="bold" />
+
+                        <EditText
+                            android:id="@+id/et_quick_network_id"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="8dp"
+                            android:background="@drawable/bg_portal_input"
+                            android:fontFamily="monospace"
+                            android:hint="输入 16 位十六进制 Network ID"
+                            android:imeOptions="actionDone"
+                            android:inputType="textVisiblePassword|textNoSuggestions"
+                            android:maxLength="16"
+                            android:paddingStart="12dp"
+                            android:paddingEnd="12dp"
+                            android:singleLine="true"
+                            android:textColor="@color/portal_text_primary"
+                            android:textColorHint="@color/portal_text_secondary"
+                            android:textSize="15sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:text="默认仅使用虚拟网段路由，不接管全局流量或 DNS。"
+                            android:textColor="@color/portal_text_secondary"
+                            android:textSize="11sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:orientation="horizontal">
+
+                            <Button
+                                android:id="@+id/btn_quick_add_connect"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="8dp"
+                                android:layout_weight="1.2"
+                                android:background="@drawable/bg_portal_button_primary"
+                                android:focusable="true"
+                                android:text="@string/portal_quick_add_connect"
+                                android:textAllCaps="false"
+                                android:textColor="@color/black"
+                                android:textSize="13sp"
+                                android:textStyle="bold" />
+
+                            <Button
+                                android:id="@+id/btn_quick_add_only"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_marginEnd="8dp"
+                                android:layout_weight="0.8"
+                                android:background="@drawable/bg_portal_button_secondary"
+                                android:focusable="true"
+                                android:text="@string/portal_quick_add_only"
+                                android:textAllCaps="false"
+                                android:textColor="@color/portal_text_primary"
+                                android:textSize="13sp" />
+
+                            <Button
+                                android:id="@+id/btn_advanced_join"
+                                android:layout_width="wrap_content"
+                                android:layout_height="40dp"
+                                android:background="@drawable/bg_portal_button_secondary"
+                                android:focusable="true"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:text="@string/portal_advanced_add"
+                                android:textAllCaps="false"
+                                android:textColor="@color/portal_text_secondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/app_version"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:textColor="@color/portal_text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </ScrollView>
+
+            <!-- 右栏：已保存的网络列表 -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="58"
+                android:background="@drawable/bg_portal_card"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="已保存的网络"
+                        android:textColor="@color/portal_text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tv_network_count"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="0 个网络"
+                        android:textColor="@color/portal_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="10dp"
+                    android:layout_marginBottom="10dp"
+                    android:background="@color/portal_border" />
+
+                <FrameLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1">
+
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/joined_networks_list"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:clipToPadding="false"
+                        android:paddingBottom="8dp"
+                        app:layoutManager="LinearLayoutManager" />
+
+                    <LinearLayout
+                        android:id="@+id/no_data"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:gravity="center"
+                        android:orientation="vertical"
+                        android:padding="24dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="尚未添加 ZeroTier 网络"
+                            android:textColor="@color/portal_text_primary"
+                            android:textSize="18sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:gravity="center"
+                            android:text="请先在顶部「Planet 设置」导入自建 Planet（如使用私有根服务器），再在左侧输入 16 位 Network ID 加入网络。"
+                            android:textColor="@color/portal_text_secondary"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+                </FrameLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 窗口内嵌删除确认面板（规避 PS Portal 原生 AlertDialog / PopupMenu 兼容问题） -->
+    <FrameLayout
+        android:id="@+id/delete_confirm_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/portal_scrim"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="460dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_portal_card"
+            android:orientation="vertical"
+            android:padding="22dp">
 
             <TextView
-                android:id="@+id/client_version"
-                android:layout_width="wrap_content"
+                android:id="@+id/tv_delete_confirm_title"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:layout_toEndOf="@+id/node_status"
-                android:padding="5dp"
-                android:text="@string/unknown_version"
-                android:textColor="?attr/lightGreyText" />
+                android:text="@string/portal_confirm_delete_title"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="18sp"
+                android:textStyle="bold" />
 
             <TextView
-                android:id="@+id/app_version"
-                android:layout_width="wrap_content"
+                android:id="@+id/tv_delete_confirm_desc"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_centerVertical="true"
-                android:layout_toEndOf="@+id/client_version"
-                android:text="@string/unknown_version"
-                android:textColor="?attr/lightGreyText" />
-        </RelativeLayout>
+                android:layout_marginTop="10dp"
+                android:text="@string/portal_confirm_delete_desc"
+                android:textColor="@color/portal_text_secondary"
+                android:textSize="14sp" />
 
-    </RelativeLayout>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:gravity="end"
+                android:orientation="horizontal">
 
-    <com.google.android.material.floatingactionbutton.FloatingActionButton
-        android:id="@+id/fab_add_network"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom|end"
-        android:layout_margin="@dimen/fab_margin"
-        app:srcCompat="@android:drawable/ic_input_add" />
-</androidx.coordinatorlayout.widget.CoordinatorLayout>
+                <Button
+                    android:id="@+id/btn_delete_cancel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="12dp"
+                    android:background="@drawable/bg_portal_button_secondary"
+                    android:focusable="true"
+                    android:minWidth="96dp"
+                    android:text="@string/portal_cancel"
+                    android:textAllCaps="false"
+                    android:textColor="@color/portal_text_primary" />
+
+                <Button
+                    android:id="@+id/btn_delete_confirm"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:background="@drawable/bg_portal_button_danger"
+                    android:focusable="true"
+                    android:minWidth="108dp"
+                    android:text="@string/portal_confirm"
+                    android:textAllCaps="false"
+                    android:textColor="#FFD5DA"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+</FrameLayout>

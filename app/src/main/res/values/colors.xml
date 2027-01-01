@@ -8,21 +8,39 @@
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 
-    <color name="tooltip_background_dark">#e6616161</color>
-    <color name="tooltip_background_light">#e6ffffff</color>
+    <color name="tooltip_background_dark">#E6616161</color>
+    <color name="tooltip_background_light">#E6FFFFFF</color>
     <color name="primary_green">#234447</color>
 
-    <color name="grey_text">#555555</color>
-    <color name="grey_text_night">#EDEDED</color>
+    <color name="grey_text">#E6EDF7</color>
+    <color name="grey_text_night">#E6EDF7</color>
 
-    <color name="light_grey_text">#dddddd</color>
-    <color name="light_grey_text_night">#ffffff</color>
+    <color name="light_grey_text">#A8B5C8</color>
+    <color name="light_grey_text_night">#A8B5C8</color>
 
-    <color name="table_row_grey">#dddddd</color>
-    <color name="table_row_grey_night">#555555</color>
+    <color name="table_row_grey">#1F293B</color>
+    <color name="table_row_grey_night">#1F293B</color>
 
     <color name="logo_bkg">#FAC073</color>
 
-    <color name="zerotier_orange">#fac073</color>
+    <color name="zerotier_orange">#FAC073</color>
     <color name="zerotier_orange_dark">#D89A4E</color>
+
+    <!-- PS Portal Dark Slate Palette -->
+    <color name="portal_bg">#0F141D</color>
+    <color name="portal_surface">#182130</color>
+    <color name="portal_surface_elevated">#222E42</color>
+    <color name="portal_surface_focused">#2A3952</color>
+    <color name="portal_border">#32415A</color>
+    <color name="portal_text_primary">#EEF3FB</color>
+    <color name="portal_text_secondary">#9AA8BE</color>
+    <color name="portal_accent">#FAC073</color>
+    <color name="portal_accent_pressed">#E0A453</color>
+    <color name="portal_status_ok">#2BD47D</color>
+    <color name="portal_status_warn">#F5B74F</color>
+    <color name="portal_status_error">#FF5E6E</color>
+    <color name="portal_status_idle">#7D8B9F</color>
+    <color name="portal_danger_bg">#4A1E27</color>
+    <color name="portal_danger_border">#D94A5A</color>
+    <color name="portal_scrim">#CC080C12</color>
 </resources>

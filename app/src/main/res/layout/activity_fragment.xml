@@ -1,26 +1,61 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/portal_bg"
     android:orientation="vertical">
 
-    <!-- 仅用于填充状态栏区域，高度由代码设为状态栏 inset；与标题栏同为官方橙色 -->
     <View
         android:id="@+id/statusBarScrim"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:background="?attr/colorPrimary" />
+        android:background="@color/portal_surface" />
 
-    <androidx.appcompat.widget.Toolbar
-        android:id="@+id/toolbar"
+    <!-- 子页面通用顶部栏（主页面隐藏此栏并使用自定义完整导航栏），无任何 OverflowMenu / PopupWindow -->
+    <LinearLayout
+        android:id="@+id/portal_header_bar"
         android:layout_width="match_parent"
-        android:layout_height="?attr/actionBarSize"
-        android:background="?attr/colorPrimary"
-        android:theme="@style/ThemeOverlay.ZeroTier.Toolbar"
-        app:popupTheme="@style/Theme.ZeroTier.PopupOverlay"
-        app:titleTextColor="@color/black" />
+        android:layout_height="56dp"
+        android:background="@color/portal_surface"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp">
+
+        <Button
+            android:id="@+id/portal_back_button"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_portal_button_secondary"
+            android:focusable="true"
+            android:minWidth="88dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="@string/portal_back"
+            android:textAllCaps="false"
+            android:textColor="@color/portal_text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/portal_header_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/app_name"
+            android:textColor="@color/portal_text_primary"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <View
+        android:id="@+id/portal_header_divider"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/portal_border" />
 
     <FrameLayout
         android:id="@+id/fragmentContainer"

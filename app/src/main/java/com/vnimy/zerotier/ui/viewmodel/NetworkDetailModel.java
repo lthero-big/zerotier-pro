@@ -8,10 +8,7 @@ import androidx.lifecycle.AndroidViewModel;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.MutableLiveData;
 
-import com.zerotier.sdk.VirtualNetworkConfig;
-
 import com.vnimy.zerotier.ZeroTierApplication;
-import com.vnimy.zerotier.events.DefaultRouteChangedEvent;
 import com.vnimy.zerotier.events.NetworkConfigChangedByUserEvent;
 import com.vnimy.zerotier.events.VirtualNetworkConfigChangedEvent;
 import com.vnimy.zerotier.events.VirtualNetworkConfigReplyEvent;
@@ -19,6 +16,7 @@ import com.vnimy.zerotier.events.VirtualNetworkConfigRequestEvent;
 import com.vnimy.zerotier.model.Network;
 import com.vnimy.zerotier.model.NetworkConfig;
 import com.vnimy.zerotier.model.NetworkDao;
+import com.zerotier.sdk.VirtualNetworkConfig;
 
 import org.greenrobot.eventbus.EventBus;
 import org.greenrobot.eventbus.Subscribe;
@@ -26,6 +24,8 @@ import org.greenrobot.eventbus.ThreadMode;
 
 /**
  * 网络详情的 ViewModel
+ * Modified for PS Portal edition (2027-01-01):
+ * - 修复全局路由开关变更后未通知 ZeroTierOneService 重新配置 TUN 的问题
  */
 public class NetworkDetailModel extends AndroidViewModel {
     private static final String TAG = "NetworkDetailViewModel";
@@ -37,110 +37,77 @@ public class NetworkDetailModel extends AndroidViewModel {
 
     public NetworkDetailModel(@NonNull Application application) {
         super(application);
-        // 注册 EventBus
         this.eventBus.register(this);
     }
 
     @Override
     protected void onCleared() {
         super.onCleared();
-        // 取消注册 EventBus
         this.eventBus.unregister(this);
     }
 
-    /**
-     * 获得指定网络的全部网络信息
-     */
     public void doRetrieveDetail(long networkId) {
         this.networkId = networkId;
         doRetrieveNetworkAndConfig();
         doRetrieveVirtualNetworkConfig();
     }
 
-    /**
-     * 获得持久化的网络配置
-     */
     private void doRetrieveNetworkAndConfig() {
-        // 在 DB 中查询网络对象
         var networkDao = ((ZeroTierApplication) getApplication())
                 .getDaoSession().getNetworkDao();
         var queryResult = networkDao.queryBuilder()
                 .where(NetworkDao.Properties.NetworkId.eq(this.networkId))
                 .build().forCurrentThread().list();
-        if (queryResult.size() > 1) {
-            Log.e(TAG, "Data inconsistency error.  More than one network with a single ID!");
-            return;
-        } else if (queryResult.size() < 1) {
-            Log.e(TAG, "Network not found!");
+        if (queryResult.size() != 1) {
+            Log.e(TAG, "Network lookup returned " + queryResult.size() + " rows");
             return;
         }
-
-        // 更新 LiveData
-        Network network = queryResult.get(0);
-        this.network.setValue(network);
-        this.networkConfig.setValue(network.getNetworkConfig());
+        Network net = queryResult.get(0);
+        this.network.setValue(net);
+        this.networkConfig.setValue(net.getNetworkConfig());
     }
 
-    /**
-     * 向 ZT 请求网络配置
-     */
     private void doRetrieveVirtualNetworkConfig() {
         this.eventBus.post(new VirtualNetworkConfigRequestEvent(this.networkId));
     }
 
-    /**
-     * 更新是否通过 ZeroTier 进行路由的网络设置
-     */
     public void doUpdateRouteViaZeroTier(boolean routeViaZeroTier) {
-        var networkConfig = this.networkConfig.getValue();
-        if (networkConfig == null) {
-            Log.e(TAG, "Network config not found!");
+        var config = this.networkConfig.getValue();
+        var net = this.network.getValue();
+        if (config == null || net == null) {
             return;
         }
-
-        // 更新数据库
-        networkConfig.setRouteViaZeroTier(routeViaZeroTier);
-        networkConfig.update();
-
-        // 触发事件
-        this.eventBus.post(new DefaultRouteChangedEvent(this.networkId, routeViaZeroTier));
+        if (config.getRouteViaZeroTier() == routeViaZeroTier) {
+            return;
+        }
+        config.setRouteViaZeroTier(routeViaZeroTier);
+        config.update();
+        this.eventBus.post(new NetworkConfigChangedByUserEvent(net));
     }
 
-    /**
-     * 处理网络配置回复事件
-     */
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onVirtualNetworkConfigReply(VirtualNetworkConfigReplyEvent event) {
         var config = event.getVirtualNetworkConfig();
-        if (config == null) {
-            Log.e(TAG, "Virtual network config not found!");
+        if (config == null || config.getNwid() != this.networkId) {
             return;
         }
-        if (config.getNwid() != this.networkId) {
-            return;
-        }
-        // 更新 LiveData
         this.virtualNetworkConfig.setValue(config);
-        // 因为网络名称可能会变化，但 Network DAO 获取的对象会自动更新，所以需要主动触发一次更新
-        var network = this.network.getValue();
-        this.network.setValue(network);
+        var net = this.network.getValue();
+        if (net != null) {
+            this.network.setValue(net);
+        }
     }
 
-    /**
-     * 处理网络配置更新事件
-     */
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onVirtualNetworkConfigChanged(VirtualNetworkConfigChangedEvent event) {
-        // 和 VirtualNetworkConfigReplyEvent 一样处理
         this.onVirtualNetworkConfigReply(new VirtualNetworkConfigReplyEvent(event.getVirtualNetworkConfig()));
     }
 
-    /**
-     * 处理本地网络设置更新事件
-     */
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onNetworkConfigChangedByUser(NetworkConfigChangedByUserEvent event) {
-        this.networkConfig.setValue(event.getNetwork().getNetworkConfig());
+        if (event.getNetwork() != null && event.getNetwork().getNetworkId() == this.networkId) {
+            this.networkConfig.setValue(event.getNetwork().getNetworkConfig());
+        }
     }
 
     public LiveData<Network> getNetwork() {

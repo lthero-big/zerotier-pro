@@ -4,6 +4,7 @@ package com.vnimy.zerotier.util;
  * 维护程序中公共的常量
  *
  * @author kaaass
+ * Modified for PS Portal edition (2027-01-01)
  */
 public class Constants {
 
@@ -64,11 +65,28 @@ public class Constants {
      */
     public static final String PREF_PLANET_SERVER_LAST_SYNC = "planet_server_last_sync";
 
+    /**
+     * 上次 Planet 导入/同步结果摘要（脱敏）
+     */
+    public static final String PREF_PLANET_LAST_RESULT = "planet_last_result";
+
+    /**
+     * 上次 Planet 操作是否成功
+     */
+    public static final String PREF_PLANET_LAST_SUCCESS = "planet_last_success";
+
+    /**
+     * 上次成功导入的自定义 Planet 来源 URL（脱敏）
+     */
+    public static final String PREF_PLANET_APPLIED_URL = "planet_applied_url";
+
     public static final String FILE_TEMP = "temp";
 
     public static final String FILE_PLANET = "planet";
 
-    public static final String CHANNEL_ID = "ZeroTier";
+    public static final String FILE_IDENTITY_PUBLIC = "identity.public";
 
-    public static final String VPN_SESSION_NAME = "ZeroTier";
+    public static final String CHANNEL_ID = "ZeroTierPortal";
+
+    public static final String VPN_SESSION_NAME = "ZeroTier Portal";
 }

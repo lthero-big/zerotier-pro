@@ -1,52 +1,43 @@
 package com.vnimy.zerotier.ui;
 
-import android.Manifest;
-import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.Bundle;
+import android.view.KeyEvent;
 
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
+import com.vnimy.zerotier.R;
+
 /**
- * 网络列表 fragment 的容器 activity
+ * PS Portal 主页面容器 Activity。
+ * Modified for PS Portal edition (2027-01-01):
+ * - 不使用 AppCompat OverflowMenu / PopupWindow，避免 Sony 系统空指针闪退
+ * - 不在启动时弹出系统通知权限或 AlertDialog（Portal 精简系统无标准通知设置页）
  */
 public class NetworkListActivity extends SingleFragmentActivity {
-    private static final int REQUEST_POST_NOTIFICATIONS = 1;
-    private static final String PREFS_UI = "zerotier_ui";
-    private static final String PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications";
+
+    @Override
+    protected boolean showPortalHeaderBar() {
+        return false;
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        requestNotificationPermissionOnce();
-    }
-
-    /**
-     * Android 13 起通知属于运行时权限。没有它，前台服务的常驻通知（含「断开连接」按钮）不会显示。
-     * 只问一次，拒绝后不再纠缠（用户可随时在系统设置里打开）。
-     */
-    private void requestNotificationPermissionOnce() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return;
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED) {
-            return;
-        }
-        SharedPreferences prefs = getSharedPreferences(PREFS_UI, MODE_PRIVATE);
-        if (prefs.getBoolean(PREF_ASKED_POST_NOTIFICATIONS, false)) {
-            return;
-        }
-        prefs.edit().putBoolean(PREF_ASKED_POST_NOTIFICATIONS, true).apply();
-        ActivityCompat.requestPermissions(this,
-                new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_POST_NOTIFICATIONS);
     }
 
     @Override
     public Fragment createFragment() {
         return new NetworkListFragment();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+            Fragment f = getSupportFragmentManager().findFragmentById(R.id.fragmentContainer);
+            if (f instanceof NetworkListFragment && ((NetworkListFragment) f).handleBackPress()) {
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 }

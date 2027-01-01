@@ -1,124 +1,182 @@
 <?xml version="1.0" encoding="utf-8"?>
-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/fragmentJoinNetwork"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:gravity="center_horizontal"
-    android:windowSoftInputMode="adjustUnspecified|stateHidden|adjustPan">
-
-    <TextView
-        android:id="@+id/network_id_textview"
-        style="?android:attr/listSeparatorTextViewStyle"
-        android:layout_height="wrap_content"
-        android:layout_alignParentTop="true"
-        android:layout_centerHorizontal="true"
-        android:text="@string/network_id_string"
-        android:textStyle="bold"
-        android:labelFor="@id/join_network_edit_text"/>
-
-    <EditText
-        android:id="@+id/join_network_edit_text"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_below="@+id/network_id_textview"
-        android:layout_centerHorizontal="true"
-        android:digits="0123456789ABCDEFabcdef"
-        android:inputType="text"
-        android:maxLength="16"
-        android:textCursorDrawable="@null"
-        android:autofillHints="" />
-
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/button_scan_network_qr"
-        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_below="@+id/join_network_edit_text"
-        android:layout_centerHorizontal="true"
-        android:layout_marginTop="8dp"
-        android:text="@string/network_scan_qr"
-        android:textColor="?attr/colorSecondary"
-        app:icon="@drawable/ic_qr_scan"
-        app:iconGravity="textStart"
-        app:iconTint="?attr/colorSecondary"
-        app:strokeColor="?attr/colorSecondary" />
-
-    <CheckBox
-        android:id="@+id/join_network_default_route"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_below="@+id/button_scan_network_qr"
-        android:text="@string/default_route" />
-
-    <TextView
-        android:id="@+id/dns_textview"
-        style="?android:attr/listSeparatorTextViewStyle"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_below="@+id/join_network_default_route"
-        android:text="@string/dns_label_string"
-        android:textStyle="bold" />
+    android:background="@color/portal_bg"
+    android:fillViewport="true">
 
     <LinearLayout
-        android:id="@+id/dns_layout"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_below="@+id/dns_textview"
-        android:layout_margin="10dp"
-        android:gravity="center"
-        android:orientation="vertical">
+        android:orientation="horizontal"
+        android:padding="16dp">
 
-        <com.google.android.material.tabs.TabLayout
-            android:id="@+id/dns_tab_layout"
-            android:layout_width="match_parent"
+        <!-- 左栏：Network ID 与默认路由策略 -->
+        <LinearLayout
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:gravity="top"
-            app:tabIndicatorColor="?attr/colorSecondary"
-            app:tabSelectedTextColor="?attr/colorSecondary">
+            android:layout_marginEnd="14dp"
+            android:layout_weight="48"
+            android:background="@drawable/bg_portal_card"
+            android:orientation="vertical"
+            android:padding="16dp">
 
-            <com.google.android.material.tabs.TabItem
-                android:id="@+id/no_dns_layout"
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/no_dns_tab_title" />
+                android:text="高级添加 ZeroTier 网络"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
 
-            <com.google.android.material.tabs.TabItem
-                android:id="@+id/network_dns_layout"
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/network_dns_tab_title" />
+                android:layout_marginTop="12dp"
+                android:text="16 位十六进制 Network ID"
+                android:textColor="@color/portal_text_secondary"
+                android:textSize="13sp" />
 
-            <com.google.android.material.tabs.TabItem
-                android:id="@+id/custom_dns_layout"
+            <EditText
+                android:id="@+id/join_network_edit_text"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_portal_input"
+                android:fontFamily="monospace"
+                android:hint="例如 8056c2e21c000001"
+                android:inputType="textVisiblePassword|textNoSuggestions"
+                android:maxLength="16"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:singleLine="true"
+                android:textColor="@color/portal_text_primary"
+                android:textColorHint="@color/portal_text_secondary"
+                android:textSize="15sp" />
+
+            <CheckBox
+                android:id="@+id/join_network_default_route"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/custom_dns_tab_title" />
-        </com.google.android.material.tabs.TabLayout>
+                android:layout_marginTop="14dp"
+                android:buttonTint="@color/portal_accent"
+                android:focusable="true"
+                android:text="通过 ZeroTier 路由全部互联网流量（默认关闭，仅在需要全局出口时手动勾选）"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="13sp" />
 
-        <androidx.viewpager.widget.ViewPager
-            android:id="@+id/dns_view_pager"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
+            <Button
+                android:id="@+id/button_join_network"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="18dp"
+                android:background="@drawable/bg_portal_button_primary"
+                android:focusable="true"
+                android:text="保存网络配置"
+                android:textAllCaps="false"
+                android:textColor="@color/black"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
-        <Button
-            android:id="@+id/button_join_network"
-            android:layout_width="wrap_content"
+        <!-- 右栏：DNS 模式选择（无 TabLayout/ViewPager 焦点陷阱） -->
+        <LinearLayout
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:gravity="center"
-            android:paddingLeft="5dp"
-            android:paddingRight="5dp"
-            android:text="@string/join_network" />
+            android:layout_weight="52"
+            android:background="@drawable/bg_portal_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="DNS 策略（默认不接管系统 DNS）"
+                android:textColor="@color/portal_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/rg_dns_mode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/rb_dns_none"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/portal_accent"
+                    android:checked="true"
+                    android:focusable="true"
+                    android:text="无 DNS（推荐默认，不接管原有 Wi-Fi DNS）"
+                    android:textColor="@color/portal_text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_dns_network"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:buttonTint="@color/portal_accent"
+                    android:focusable="true"
+                    android:text="网络 DNS（使用 ZTNET / 控制器下发的 DNS）"
+                    android:textColor="@color/portal_text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rb_dns_custom"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:buttonTint="@color/portal_accent"
+                    android:focusable="true"
+                    android:text="自定义 DNS 服务器"
+                    android:textColor="@color/portal_text_primary"
+                    android:textSize="13sp" />
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/box_custom_dns_inputs"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <EditText
+                    android:id="@+id/et_dns_v4_1"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:background="@drawable/bg_portal_input"
+                    android:fontFamily="monospace"
+                    android:hint="IPv4 DNS 1（例如 10.147.20.1）"
+                    android:inputType="textVisiblePassword|textNoSuggestions"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:singleLine="true"
+                    android:textColor="@color/portal_text_primary"
+                    android:textColorHint="@color/portal_text_secondary"
+                    android:textSize="13sp" />
+
+                <EditText
+                    android:id="@+id/et_dns_v4_2"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_portal_input"
+                    android:fontFamily="monospace"
+                    android:hint="IPv4 DNS 2（可选）"
+                    android:inputType="textVisiblePassword|textNoSuggestions"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:singleLine="true"
+                    android:textColor="@color/portal_text_primary"
+                    android:textColorHint="@color/portal_text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
-
-    <android.inputmethodservice.KeyboardView
-        android:id="@+id/join_network_keyboard"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_alignParentBottom="true"
-        android:layout_centerHorizontal="true"
-        android:focusable="true"
-        android:focusableInTouchMode="true"
-        android:visibility="gone" />
-</RelativeLayout>
+</ScrollView>

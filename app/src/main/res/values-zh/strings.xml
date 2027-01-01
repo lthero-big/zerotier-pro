@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ZeroTier</string>
+    <string name="app_name">ZeroTier Portal</string>
     <string name="button_connect">连接</string>
     <string name="button_disconnect">断开连接</string>
     <string name="custom_dns">DNS 服务器</string>
@@ -192,4 +192,27 @@
     <string name="check_update_open">去下载</string>
     <string name="check_update_failed">检查更新失败</string>
     <string name="check_update_no_server">请先设置行星服务器地址</string>
+
+    <!-- PS Portal 适配版新增文案 -->
+    <string name="portal_back">← 返回</string>
+    <string name="diagnostics_title">诊断与日志</string>
+    <string name="status_connecting_short">正在连接…</string>
+    <string name="planet_mode_official">官方 Planet</string>
+    <string name="planet_mode_custom">自定义 Planet</string>
+    <string name="portal_btn_planet">Planet 设置</string>
+    <string name="portal_btn_peers">节点列表</string>
+    <string name="portal_btn_moon">Moon</string>
+    <string name="portal_btn_diag">诊断日志</string>
+    <string name="portal_btn_settings">设置</string>
+    <string name="portal_quick_add_connect">添加并连接</string>
+    <string name="portal_quick_add_only">仅添加</string>
+    <string name="portal_advanced_add">高级选项</string>
+    <string name="portal_detail">详情</string>
+    <string name="portal_refresh">刷新</string>
+    <string name="portal_export_logs">导出脱敏日志</string>
+    <string name="portal_clear_logs">清空运行记录</string>
+    <string name="portal_confirm_delete_title">确认删除网络？</string>
+    <string name="portal_confirm_delete_desc">仅删除该网络记录，不会影响本机节点身份或 Planet 配置。</string>
+    <string name="portal_confirm">确认删除</string>
+    <string name="portal_cancel">取消</string>
 </resources>

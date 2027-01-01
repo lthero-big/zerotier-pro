@@ -9,17 +9,22 @@ import com.zerotier.sdk.DataStoreGetListener;
 import com.zerotier.sdk.DataStorePutListener;
 
 import com.vnimy.zerotier.util.Constants;
+import com.vnimy.zerotier.util.PlanetSyncer;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 
 /**
- * Zerotier 文件数据源
+ * ZeroTier 文件数据源（持久化本机身份 identity.public / identity.secret 及自定义 Planet 重定向）。
+ *
+ * Modified for PS Portal edition (2027-01-01).
  */
 public class DataStore implements DataStoreGetListener, DataStorePutListener {
 
@@ -33,30 +38,32 @@ public class DataStore implements DataStoreGetListener, DataStorePutListener {
 
     @Override
     public int onDataStorePut(String name, byte[] buffer, boolean secure) {
-        Log.d(TAG, "Writing File: " + name + ", to: " + this.context.getFilesDir());
-        // 保护自定义 Planet 文件
+        // 不打印敏感文件内容，仅记录文件名
+        Log.d(TAG, "Writing File: " + name);
+        // 保护自定义 Planet 文件不被 core 覆盖
         if (hookPlanetFile(name)) {
             return 0;
         }
         try {
             if (name.contains("/")) {
-                File file = new File(this.context.getFilesDir(), name.substring(0, name.lastIndexOf('/')));
-                if (!file.exists()) {
-                    file.mkdirs();
+                File dir = new File(this.context.getFilesDir(), name.substring(0, name.lastIndexOf('/')));
+                if (!dir.exists()) {
+                    dir.mkdirs();
                 }
-                FileOutputStream fileOutputStream = new FileOutputStream(new File(file, name.substring(name.lastIndexOf('/') + 1)));
-                fileOutputStream.write(buffer);
-                fileOutputStream.flush();
-                fileOutputStream.close();
+                try (FileOutputStream fos = new FileOutputStream(
+                        new File(dir, name.substring(name.lastIndexOf('/') + 1)))) {
+                    fos.write(buffer);
+                    fos.flush();
+                }
                 return 0;
             }
-            FileOutputStream openFileOutput = this.context.openFileOutput(name, 0);
-            openFileOutput.write(buffer);
-            openFileOutput.flush();
-            openFileOutput.close();
+            try (FileOutputStream fos = this.context.openFileOutput(name, Context.MODE_PRIVATE)) {
+                fos.write(buffer);
+                fos.flush();
+            }
             return 0;
         } catch (FileNotFoundException e) {
-            e.printStackTrace();
+            Log.e(TAG, "FileNotFound writing " + name, e);
             return -1;
         } catch (IOException e2) {
             StringWriter stringWriter = new StringWriter();
@@ -81,11 +88,7 @@ public class DataStore implements DataStoreGetListener, DataStorePutListener {
         }
         if (name.contains("/")) {
             File file = new File(this.context.getFilesDir(), name);
-            if (!file.exists()) {
-                deleted = true;
-            } else {
-                deleted = file.delete();
-            }
+            deleted = !file.exists() || file.delete();
         } else {
             deleted = this.context.deleteFile(name);
         }
@@ -98,46 +101,83 @@ public class DataStore implements DataStoreGetListener, DataStorePutListener {
         if (hookPlanetFile(name)) {
             name = Constants.FILE_CUSTOM_PLANET;
         }
-        // 读入文件
         try {
+            File target;
             if (name.contains("/")) {
-                File file = new File(this.context.getFilesDir(), name.substring(0, name.lastIndexOf('/')));
-                if (!file.exists()) {
-                    file.mkdirs();
+                File dir = new File(this.context.getFilesDir(), name.substring(0, name.lastIndexOf('/')));
+                if (!dir.exists()) {
+                    dir.mkdirs();
                 }
-                File file2 = new File(file, name.substring(name.lastIndexOf('/') + 1));
-                if (!file2.exists()) {
+                target = new File(dir, name.substring(name.lastIndexOf('/') + 1));
+                if (!target.exists()) {
                     return 0;
                 }
-                FileInputStream fileInputStream = new FileInputStream(file2);
-                int read = fileInputStream.read(out_buffer);
-                fileInputStream.close();
-                return read;
+            } else {
+                target = new File(this.context.getFilesDir(), name);
+                if (!target.exists()) {
+                    return -1;
+                }
             }
-            FileInputStream openFileInput = this.context.openFileInput(name);
-            int read2 = openFileInput.read(out_buffer);
-            openFileInput.close();
-            return read2;
+            try (FileInputStream fis = new FileInputStream(target)) {
+                int total = 0;
+                while (total < out_buffer.length) {
+                    int read = fis.read(out_buffer, total, out_buffer.length - total);
+                    if (read <= 0) {
+                        break;
+                    }
+                    total += read;
+                }
+                return total;
+            }
         } catch (FileNotFoundException unused) {
             return -1;
         } catch (IOException e) {
-            Log.e(TAG, "", e);
+            Log.e(TAG, "IOException reading " + name, e);
             return -2;
         } catch (Exception e) {
-            Log.e(TAG, "", e);
+            Log.e(TAG, "Error reading " + name, e);
             return -3;
         }
     }
 
     /**
-     * 判断自定义 Planet 文件
+     * 判断是否重定向 planet 读取到自定义 Planet 文件。
+     * 仅在开关打开且自定义文件通过校验时才重定向，否则回退官方内置 Planet。
      */
     boolean hookPlanetFile(String name) {
         if (Constants.FILE_PLANET.equals(name)) {
-            return PreferenceManager
+            boolean enabled = PreferenceManager
                     .getDefaultSharedPreferences(this.context)
                     .getBoolean(Constants.PREF_PLANET_USE_CUSTOM, false);
+            if (!enabled) {
+                return false;
+            }
+            File custom = new File(this.context.getFilesDir(), Constants.FILE_CUSTOM_PLANET);
+            return PlanetSyncer.validatePlanetFile(custom) == null;
         }
         return false;
+    }
+
+    /**
+     * 安全读取已持久化的 10 位十六进制公开 Node ID（仅读取 identity.public 前缀，绝不触碰 identity.secret）。
+     */
+    public static String readPersistedNodeId(Context context) {
+        File pubFile = new File(context.getFilesDir(), Constants.FILE_IDENTITY_PUBLIC);
+        if (!pubFile.isFile()) {
+            return null;
+        }
+        try (BufferedReader reader = new BufferedReader(new FileReader(pubFile))) {
+            String line = reader.readLine();
+            if (line == null) {
+                return null;
+            }
+            int colon = line.indexOf(':');
+            String id = (colon > 0 ? line.substring(0, colon) : line).trim().toLowerCase();
+            if (id.matches("[0-9a-f]{10}")) {
+                return id;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 }

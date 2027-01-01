@@ -1,12 +1,10 @@
 package com.vnimy.zerotier.service;
 
 import android.os.ParcelFileDescriptor;
-import android.support.v4.media.session.PlaybackStateCompat;
 import android.util.Log;
 
 import com.zerotier.sdk.Node;
 import com.zerotier.sdk.ResultCode;
-import com.zerotier.sdk.VirtualNetworkConfig;
 import com.zerotier.sdk.VirtualNetworkFrameListener;
 import com.zerotier.sdk.util.StringUtils;
 
@@ -20,14 +18,18 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Objects;
 
-// TODO: clear up
+/**
+ * TUN/TAP 适配器：转发 Android TUN 与 ZeroTier 虚拟以太网帧。
+ * Modified for PS Portal edition (2027-01-01):
+ * - 移除热路径逐包 Log.d，降低串流延迟与 CPU 开销
+ * - 修复 TUN 关闭后 IOException 死循环与空指针风险
+ */
 public class TunTapAdapter implements VirtualNetworkFrameListener {
     public static final String TAG = "TunTapAdapter";
     private static final int ARP_PACKET = 2054;
@@ -36,13 +38,13 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
     private final HashMap<Route, Long> routeMap = new HashMap<>();
     private final long networkId;
     private final ZeroTierOneService ztService;
-    private ARPTable arpTable = new ARPTable();
-    private FileInputStream in;
-    private NDPTable ndpTable = new NDPTable();
-    private Node node;
-    private FileOutputStream out;
-    private Thread receiveThread;
-    private ParcelFileDescriptor vpnSocket;
+    private volatile ARPTable arpTable = new ARPTable();
+    private volatile FileInputStream in;
+    private volatile NDPTable ndpTable = new NDPTable();
+    private volatile Node node;
+    private volatile FileOutputStream out;
+    private volatile Thread receiveThread;
+    private volatile ParcelFileDescriptor vpnSocket;
 
     public TunTapAdapter(ZeroTierOneService zeroTierOneService, long j) {
         this.ztService = zeroTierOneService;
@@ -113,76 +115,82 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
 
             @Override
             public void run() {
-                // 创建 ARP、NDP 表
                 if (TunTapAdapter.this.ndpTable == null) {
                     TunTapAdapter.this.ndpTable = new NDPTable();
                 }
                 if (TunTapAdapter.this.arpTable == null) {
                     TunTapAdapter.this.arpTable = new ARPTable();
                 }
-                // 转发 TUN 消息至 Zerotier
                 try {
                     Log.d(TunTapAdapter.TAG, "TUN Receive Thread Started");
                     var buffer = ByteBuffer.allocate(32767);
                     buffer.order(ByteOrder.LITTLE_ENDIAN);
                     while (!isInterrupted()) {
+                        FileInputStream currentIn = TunTapAdapter.this.in;
+                        if (currentIn == null || TunTapAdapter.this.vpnSocket == null) {
+                            break;
+                        }
                         try {
-                            boolean noDataBeenRead = true;
-                            int readCount = TunTapAdapter.this.in.read(buffer.array());
+                            int readCount = currentIn.read(buffer.array());
                             if (readCount > 0) {
                                 DebugLog.d(TunTapAdapter.TAG, "Sending packet to ZeroTier. " + readCount + " bytes.");
                                 var readData = new byte[readCount];
                                 System.arraycopy(buffer.array(), 0, readData, 0, readCount);
-                                byte iPVersion = IPPacketUtils.getIPVersion(readData);
-                                if (iPVersion == 4) {
+                                byte ipVersion = IPPacketUtils.getIPVersion(readData);
+                                if (ipVersion == 4) {
                                     TunTapAdapter.this.handleIPv4Packet(readData);
-                                } else if (iPVersion == 6) {
+                                } else if (ipVersion == 6) {
                                     TunTapAdapter.this.handleIPv6Packet(readData);
-                                } else {
-                                    Log.e(TunTapAdapter.TAG, "Unknown IP version");
                                 }
                                 buffer.clear();
-                                noDataBeenRead = false;
-                            }
-                            if (noDataBeenRead) {
+                            } else if (readCount < 0) {
+                                break;
+                            } else {
                                 Thread.sleep(10);
                             }
                         } catch (IOException e) {
-                            Log.e(TunTapAdapter.TAG, "Error in TUN Receive: " + e.getMessage(), e);
+                            if (isInterrupted() || TunTapAdapter.this.vpnSocket == null) {
+                                break;
+                            }
+                            Log.w(TunTapAdapter.TAG, "Error in TUN Receive: " + e.getMessage());
+                            Thread.sleep(100);
                         }
                     }
                 } catch (InterruptedException ignored) {
                 }
                 Log.d(TunTapAdapter.TAG, "TUN Receive Thread ended");
-                // 关闭 ARP、NDP 表
-                TunTapAdapter.this.ndpTable.stop();
-                TunTapAdapter.this.ndpTable = null;
-                TunTapAdapter.this.arpTable.stop();
-                TunTapAdapter.this.arpTable = null;
+                NDPTable ndp = TunTapAdapter.this.ndpTable;
+                if (ndp != null) {
+                    ndp.stop();
+                    TunTapAdapter.this.ndpTable = null;
+                }
+                ARPTable arp = TunTapAdapter.this.arpTable;
+                if (arp != null) {
+                    arp.stop();
+                    TunTapAdapter.this.arpTable = null;
+                }
             }
         };
         this.receiveThread.start();
     }
 
     private void handleIPv4Packet(byte[] packetData) {
+        Node currentNode = this.node;
+        ARPTable arp = this.arpTable;
+        if (currentNode == null || arp == null) {
+            return;
+        }
         boolean isMulticast;
         long destMac;
         var destIP = IPPacketUtils.getDestIP(packetData);
         var sourceIP = IPPacketUtils.getSourceIP(packetData);
         var virtualNetworkConfig = this.ztService.getVirtualNetworkConfig(this.networkId);
 
-        if (virtualNetworkConfig == null) {
-            Log.e(TAG, "TunTapAdapter has no network config yet");
-            return;
-        } else if (destIP == null) {
-            Log.e(TAG, "destAddress is null");
-            return;
-        } else if (sourceIP == null) {
-            Log.e(TAG, "sourceAddress is null");
+        if (virtualNetworkConfig == null || destIP == null || sourceIP == null) {
             return;
         }
         if (isIPv4Multicast(destIP)) {
-            var result = this.node.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
+            var result = currentNode.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
             if (result != ResultCode.RESULT_OK) {
                 Log.e(TAG, "Error when calling multicastSubscribe: " + result);
             }
@@ -193,7 +201,6 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         var route = routeForDestination(destIP);
         var gateway = route != null ? route.getGateway() : null;
 
-        // 查找当前节点的 v4 地址
         var ztAddresses = virtualNetworkConfig.getAssignedAddresses();
         InetAddress localV4Address = null;
         int cidr = 0;
@@ -212,58 +219,54 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
             destIP = gateway;
         }
         if (localV4Address == null) {
-            Log.e(TAG, "Couldn't determine local address");
             return;
         }
 
         long localMac = virtualNetworkConfig.getMac();
         long[] nextDeadline = new long[1];
-        if (isMulticast || this.arpTable.hasMacForAddress(destIP)) {
-            // 已确定目标 MAC，直接发送
+        if (isMulticast || arp.hasMacForAddress(destIP)) {
             if (isIPv4Multicast(destIP)) {
                 destMac = multicastAddressToMAC(destIP);
             } else {
-                destMac = this.arpTable.getMacForAddress(destIP);
+                destMac = arp.getMacForAddress(destIP);
             }
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV4_PACKET, 0, packetData, nextDeadline);
+            var result = currentNode.processVirtualNetworkFrame(
+                    System.currentTimeMillis(), this.networkId, localMac, destMac, IPV4_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
-                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result.toString());
+                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result);
                 return;
             }
-            Log.d(TAG, "Packet sent to ZT");
+            DebugLog.d(TAG, "Packet sent to ZT");
             this.ztService.setNextBackgroundTaskDeadline(nextDeadline[0]);
         } else {
-            // 目标 MAC 未知，进行 ARP 查询
-            Log.d(TAG, "Unknown dest MAC address.  Need to look it up. " + destIP);
+            DebugLog.d(TAG, "Unknown dest MAC address, sending ARP for " + destIP);
             destMac = InetAddressUtils.BROADCAST_MAC_ADDRESS;
-            packetData = this.arpTable.getRequestPacket(localMac, localV4Address, destIP);
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, ARP_PACKET, 0, packetData, nextDeadline);
+            packetData = arp.getRequestPacket(localMac, localV4Address, destIP);
+            var result = currentNode.processVirtualNetworkFrame(
+                    System.currentTimeMillis(), this.networkId, localMac, destMac, ARP_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
-                Log.e(TAG, "Error sending ARP packet: " + result.toString());
+                Log.e(TAG, "Error sending ARP packet: " + result);
                 return;
             }
-            Log.d(TAG, "ARP Request Sent!");
             this.ztService.setNextBackgroundTaskDeadline(nextDeadline[0]);
         }
     }
 
     private void handleIPv6Packet(byte[] packetData) {
+        Node currentNode = this.node;
+        NDPTable ndp = this.ndpTable;
+        if (currentNode == null || ndp == null) {
+            return;
+        }
         var destIP = IPPacketUtils.getDestIP(packetData);
         var sourceIP = IPPacketUtils.getSourceIP(packetData);
         var virtualNetworkConfig = this.ztService.getVirtualNetworkConfig(this.networkId);
 
-        if (virtualNetworkConfig == null) {
-            Log.e(TAG, "TunTapAdapter has no network config yet");
-            return;
-        } else if (destIP == null) {
-            Log.e(TAG, "destAddress is null");
-            return;
-        } else if (sourceIP == null) {
-            Log.e(TAG, "sourceAddress is null");
+        if (virtualNetworkConfig == null || destIP == null || sourceIP == null) {
             return;
         }
         if (this.isIPv6Multicast(destIP)) {
-            var result = this.node.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
+            var result = currentNode.multicastSubscribe(this.networkId, multicastAddressToMAC(destIP));
             if (result != ResultCode.RESULT_OK) {
                 Log.e(TAG, "Error when calling multicastSubscribe: " + result);
             }
@@ -271,14 +274,13 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         var route = routeForDestination(destIP);
         var gateway = route != null ? route.getGateway() : null;
 
-        // 查找当前节点的 v6 地址
         var ztAddresses = virtualNetworkConfig.getAssignedAddresses();
-        InetAddress localV4Address = null;
+        InetAddress localV6Address = null;
         int cidr = 0;
 
         for (var address : ztAddresses) {
             if (address.getAddress() instanceof Inet6Address) {
-                localV4Address = address.getAddress();
+                localV6Address = address.getAddress();
                 cidr = address.getPort();
                 break;
             }
@@ -289,113 +291,108 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
         if (gateway != null && !Objects.equals(destRoute, sourceRoute)) {
             destIP = gateway;
         }
-        if (localV4Address == null) {
-            Log.e(TAG, "Couldn't determine local address");
+        if (localV6Address == null) {
             return;
         }
 
         long localMac = virtualNetworkConfig.getMac();
         long[] nextDeadline = new long[1];
 
-        // 确定目标 MAC 地址
         long destMac;
         boolean sendNSPacket = false;
         if (this.isNeighborSolicitation(packetData)) {
-            // 收到本地 NS 报文，根据 NDP 表记录确定是否广播查询
-            if (this.ndpTable.hasMacForAddress(destIP)) {
-                destMac = this.ndpTable.getMacForAddress(destIP);
+            if (ndp.hasMacForAddress(destIP)) {
+                destMac = ndp.getMacForAddress(destIP);
             } else {
                 destMac = InetAddressUtils.ipv6ToMulticastAddress(destIP);
             }
         } else if (this.isIPv6Multicast(destIP)) {
-            // 多播报文
             destMac = multicastAddressToMAC(destIP);
         } else if (this.isNeighborAdvertisement(packetData)) {
-            // 收到本地 NA 报文
-            if (this.ndpTable.hasMacForAddress(destIP)) {
-                destMac = this.ndpTable.getMacForAddress(destIP);
-            } else {
-                // 目标 MAC 未知，不发送数据包
-                destMac = 0L;
-            }
+            destMac = ndp.hasMacForAddress(destIP) ? ndp.getMacForAddress(destIP) : 0L;
             sendNSPacket = true;
         } else {
-            // 收到普通数据包，根据 NDP 表记录确定是否发送 NS 请求
-            if (this.ndpTable.hasMacForAddress(destIP)) {
-                // 目标地址 MAC 已知
-                destMac = this.ndpTable.getMacForAddress(destIP);
+            if (ndp.hasMacForAddress(destIP)) {
+                destMac = ndp.getMacForAddress(destIP);
             } else {
                 destMac = 0L;
                 sendNSPacket = true;
             }
         }
-        // 发送数据包
+
         if (destMac != 0L) {
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
+            var result = currentNode.processVirtualNetworkFrame(
+                    System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
-                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result.toString());
+                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result);
             } else {
-                DebugLog.d(TAG, "Packet sent to ZT");
+                DebugLog.d(TAG, "IPv6 Packet sent to ZT");
                 this.ztService.setNextBackgroundTaskDeadline(nextDeadline[0]);
             }
         }
-        // 发送 NS 请求
         if (sendNSPacket) {
             if (destMac == 0L) {
                 destMac = InetAddressUtils.ipv6ToMulticastAddress(destIP);
             }
-            Log.d(TAG, "Sending Neighbor Solicitation");
-            packetData = this.ndpTable.getNeighborSolicitationPacket(sourceIP, destIP, localMac);
-            var result = this.node.processVirtualNetworkFrame(System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
+            packetData = ndp.getNeighborSolicitationPacket(sourceIP, destIP, localMac);
+            var result = currentNode.processVirtualNetworkFrame(
+                    System.currentTimeMillis(), this.networkId, localMac, destMac, IPV6_PACKET, 0, packetData, nextDeadline);
             if (result != ResultCode.RESULT_OK) {
-                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result.toString());
+                Log.e(TAG, "Error calling processVirtualNetworkFrame: " + result);
             } else {
-                Log.d(TAG, "Neighbor Solicitation sent to ZT");
                 this.ztService.setNextBackgroundTaskDeadline(nextDeadline[0]);
             }
         }
-
     }
 
     public void interrupt() {
-        if (this.receiveThread != null) {
+        Thread thread = this.receiveThread;
+        this.vpnSocket = null;
+        FileInputStream currentIn = this.in;
+        FileOutputStream currentOut = this.out;
+        this.in = null;
+        this.out = null;
+        if (currentIn != null) {
             try {
-                this.in.close();
-                this.out.close();
-            } catch (IOException e) {
-                Log.e(TAG, "Error stopping in/out: " + e.getMessage(), e);
+                currentIn.close();
+            } catch (IOException ignored) {
             }
-            this.receiveThread.interrupt();
+        }
+        if (currentOut != null) {
             try {
-                this.receiveThread.join();
+                currentOut.close();
+            } catch (IOException ignored) {
+            }
+        }
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(1500);
             } catch (InterruptedException ignored) {
             }
         }
     }
 
     public void join() throws InterruptedException {
-        this.receiveThread.join();
+        Thread thread = this.receiveThread;
+        if (thread != null) {
+            thread.join(1500);
+        }
     }
 
     private boolean isNeighborSolicitation(byte[] packetData) {
-        return packetData[6] == 58 && packetData[40] == -121;
+        return packetData.length > 40 && packetData[6] == 58 && packetData[40] == -121;
     }
 
     private boolean isNeighborAdvertisement(byte[] packetData) {
-        return packetData[6] == 58 && packetData[40] == -120;
+        return packetData.length > 40 && packetData[6] == 58 && packetData[40] == -120;
     }
 
     public boolean isRunning() {
         var thread = this.receiveThread;
-        if (thread == null) {
-            return false;
-        }
-        return thread.isAlive();
+        return thread != null && thread.isAlive();
     }
 
-    /**
-     * 响应并处理 ZT 网络发送至本节点的以太网帧
-     */
     @Override
     public void onVirtualNetworkFrame(long networkId, long srcMac, long destMac, long etherType,
                                       long vlanId, byte[] frameData) {
@@ -405,17 +402,22 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                 " Dest MAC: " + StringUtils.macAddressToString(destMac) +
                 " Ether type: " + StringUtils.etherTypeToString(etherType) +
                 " VLAN ID: " + vlanId + " Frame Length: " + frameData.length);
-        if (this.vpnSocket == null) {
-            Log.e(TAG, "vpnSocket is null!");
-        } else if (this.in == null || this.out == null) {
-            Log.e(TAG, "no in/out streams");
-        } else if (etherType == ARP_PACKET) {
-            // 收到 ARP 包。更新 ARP 表，若需要则进行应答
-            Log.d(TAG, "Got ARP Packet");
-            var arpReply = this.arpTable.processARPPacket(frameData);
+        FileOutputStream currentOut = this.out;
+        Node currentNode = this.node;
+        if (this.vpnSocket == null || currentOut == null || currentNode == null) {
+            return;
+        }
+        if (etherType == ARP_PACKET) {
+            ARPTable arp = this.arpTable;
+            if (arp == null) {
+                return;
+            }
+            var arpReply = arp.processARPPacket(frameData);
             if (arpReply != null && arpReply.getDestMac() != 0 && arpReply.getDestAddress() != null) {
-                // 获取本地 V4 地址
-                var networkConfig = this.node.networkConfig(networkId);
+                var networkConfig = currentNode.networkConfig(networkId);
+                if (networkConfig == null) {
+                    return;
+                }
                 InetAddress localV4Address = null;
                 for (var address : networkConfig.getAssignedAddresses()) {
                     if (address.getAddress() instanceof Inet4Address) {
@@ -423,65 +425,59 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                         break;
                     }
                 }
-                // 构造并返回 ARP 应答
                 if (localV4Address != null) {
                     var nextDeadline = new long[1];
-                    var packetData = this.arpTable.getReplyPacket(networkConfig.getMac(),
+                    var packetData = arp.getReplyPacket(networkConfig.getMac(),
                             localV4Address, arpReply.getDestMac(), arpReply.getDestAddress());
-                    var result = this.node
-                            .processVirtualNetworkFrame(System.currentTimeMillis(), networkId,
-                                    networkConfig.getMac(), srcMac, ARP_PACKET, 0,
-                                    packetData, nextDeadline);
+                    var result = currentNode.processVirtualNetworkFrame(
+                            System.currentTimeMillis(), networkId,
+                            networkConfig.getMac(), srcMac, ARP_PACKET, 0,
+                            packetData, nextDeadline);
                     if (result != ResultCode.RESULT_OK) {
-                        Log.e(TAG, "Error sending ARP packet: " + result.toString());
+                        Log.e(TAG, "Error sending ARP reply: " + result);
                         return;
                     }
-                    Log.d(TAG, "ARP Reply Sent!");
                     this.ztService.setNextBackgroundTaskDeadline(nextDeadline[0]);
                 }
             }
         } else if (etherType == IPV4_PACKET) {
-            // 收到 IPv4 包。根据需要发送至 TUN
-            DebugLog.d(TAG, "Got IPv4 packet. Length: " + frameData.length + " Bytes");
             try {
                 var sourceIP = IPPacketUtils.getSourceIP(frameData);
                 if (sourceIP != null) {
                     if (isIPv4Multicast(sourceIP)) {
-                        var result = this.node.multicastSubscribe(this.networkId, multicastAddressToMAC(sourceIP));
-                        if (result != ResultCode.RESULT_OK) {
-                            Log.e(TAG, "Error when calling multicastSubscribe: " + result);
-                        }
+                        currentNode.multicastSubscribe(this.networkId, multicastAddressToMAC(sourceIP));
                     } else {
-                        this.arpTable.setAddress(sourceIP, srcMac);
+                        ARPTable arp = this.arpTable;
+                        if (arp != null) {
+                            arp.setAddress(sourceIP, srcMac);
+                        }
                     }
                 }
-                this.out.write(frameData);
+                currentOut.write(frameData);
             } catch (Exception e) {
-                Log.e(TAG, "Error writing data to vpn socket: " + e.getMessage(), e);
+                if (this.vpnSocket != null) {
+                    Log.w(TAG, "Error writing IPv4 frame to TUN: " + e.getMessage());
+                }
             }
         } else if (etherType == IPV6_PACKET) {
-            // 收到 IPv6 包。根据需要发送至 TUN，并更新 NDP 表
-            DebugLog.d(TAG, "Got IPv6 packet. Length: " + frameData.length + " Bytes");
             try {
                 var sourceIP = IPPacketUtils.getSourceIP(frameData);
                 if (sourceIP != null) {
                     if (isIPv6Multicast(sourceIP)) {
-                        var result = this.node.multicastSubscribe(this.networkId, multicastAddressToMAC(sourceIP));
-                        if (result != ResultCode.RESULT_OK) {
-                            Log.e(TAG, "Error when calling multicastSubscribe: " + result);
-                        }
+                        currentNode.multicastSubscribe(this.networkId, multicastAddressToMAC(sourceIP));
                     } else {
-                        this.ndpTable.setAddress(sourceIP, srcMac);
+                        NDPTable ndp = this.ndpTable;
+                        if (ndp != null) {
+                            ndp.setAddress(sourceIP, srcMac);
+                        }
                     }
                 }
-                this.out.write(frameData);
+                currentOut.write(frameData);
             } catch (Exception e) {
-                Log.e(TAG, "Error writing data to vpn socket: " + e.getMessage(), e);
+                if (this.vpnSocket != null) {
+                    Log.w(TAG, "Error writing IPv6 frame to TUN: " + e.getMessage());
+                }
             }
-        } else if (frameData.length >= 14) {
-            Log.d(TAG, "Unknown Packet Type Received: 0x" + String.format("%02X%02X", frameData[12], frameData[13]));
-        } else {
-            Log.d(TAG, "Unknown Packet Received.  Packet Length: " + frameData.length);
         }
     }
 
@@ -493,17 +489,6 @@ public class TunTapAdapter implements VirtualNetworkFrameListener {
                 }
             }
             return null;
-        }
-    }
-
-    private long networkIdForDestination(InetAddress destAddress) {
-        synchronized (this.routeMap) {
-            for (Route route : this.routeMap.keySet()) {
-                if (route.belongsToRoute(destAddress)) {
-                    return this.routeMap.get(route);
-                }
-            }
-            return 0;
         }
     }
 }

@@ -2,8 +2,8 @@ plugins {
     id 'com.android.library'
 }
 
-// NDK 由 local.properties 的 ndk.dir 指定（SDK 内 NDK 目录名是 android-ndk-r28c 而不是版本号，
-// 只写 ndkVersion 时 AGP 会去 ndk/28.2.13676358 找并在找不到时尝试安装）
+// Modified for PS Portal edition (2027-01-01):
+// PS Portal (Bengal) 原生 ABI 为 arm64-v8a，默认构建 arm64-v8a；如需 32 位兼容可追加 'armeabi-v7a'。
 android {
     namespace 'com.zerotier.sdk'
     compileSdk rootProject.ext.compileSdkVersion
@@ -15,9 +15,8 @@ android {
         targetSdk rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
-        // 交付产物面向手机，只构建两个 ARM ABI（同时显著缩短内核编译时间）
         ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a'
+            abiFilters 'arm64-v8a'
         }
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -45,7 +44,6 @@ android {
     externalNativeBuild {
         cmake {
             path file('../externals/core/java/CMakeLists.txt')
-            // 实际使用的 CMake 由 local.properties 的 cmake.dir 指定（3.22.1）
             version '3.22.1'
         }
     }

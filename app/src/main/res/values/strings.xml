@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">ZeroTier</string>
+    <string name="app_name">ZeroTier Portal</string>
 
     <string name="button_connect">Connect</string>
     <string name="button_disconnect">Disconnect</string>
@@ -194,4 +194,27 @@
     <string name="check_update_open">Download</string>
     <string name="check_update_failed">Update check failed</string>
     <string name="check_update_no_server">Set the planet server address first</string>
+
+    <!-- PS Portal Edition strings -->
+    <string name="portal_back">← Back</string>
+    <string name="diagnostics_title">Diagnostics &amp; Logs</string>
+    <string name="status_connecting_short">Connecting…</string>
+    <string name="planet_mode_official">Official Planet</string>
+    <string name="planet_mode_custom">Custom Planet</string>
+    <string name="portal_btn_planet">Planet Settings</string>
+    <string name="portal_btn_peers">Peers</string>
+    <string name="portal_btn_moon">Moon</string>
+    <string name="portal_btn_diag">Diagnostics</string>
+    <string name="portal_btn_settings">Settings</string>
+    <string name="portal_quick_add_connect">Add &amp; Connect</string>
+    <string name="portal_quick_add_only">Add Only</string>
+    <string name="portal_advanced_add">Advanced…</string>
+    <string name="portal_detail">Details</string>
+    <string name="portal_refresh">Refresh</string>
+    <string name="portal_export_logs">Export Sanitized Logs</string>
+    <string name="portal_clear_logs">Clear Runtime Logs</string>
+    <string name="portal_confirm_delete_title">Delete Network?</string>
+    <string name="portal_confirm_delete_desc">This removes the network entry from this device. Your node identity and Planet settings are preserved.</string>
+    <string name="portal_confirm">Confirm</string>
+    <string name="portal_cancel">Cancel</string>
 </resources>

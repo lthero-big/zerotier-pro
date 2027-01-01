@@ -3,6 +3,18 @@ plugins {
     id 'org.greenrobot.greendao'
 }
 
+// Modified for PS Portal edition (2027-01-01)
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def signingStoreFile = System.getenv('SIGNING_STORE_FILE') ?: localProps.getProperty('signing.storeFile')
+def signingStorePassword = System.getenv('SIGNING_STORE_PASSWORD') ?: localProps.getProperty('signing.storePassword')
+def signingKeyAlias = System.getenv('SIGNING_KEY_ALIAS') ?: localProps.getProperty('signing.keyAlias')
+def signingKeyPassword = System.getenv('SIGNING_KEY_PASSWORD') ?: localProps.getProperty('signing.keyPassword')
+def hasReleaseSigning = signingStoreFile && signingStorePassword && signingKeyAlias && signingKeyPassword
+
 greendao {
     schemaVersion 22
     daoPackage 'com.vnimy.zerotier.model'
@@ -11,22 +23,39 @@ greendao {
 android {
     compileSdk rootProject.ext.compileSdkVersion
     buildToolsVersion '35.0.0'
+    ndkVersion '28.2.13676358'
 
     defaultConfig {
-        applicationId "com.vnimy.zerotier"
+        applicationId "com.vnimy.zerotier.portal"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 22
-        versionName "2.0.4"
+        versionCode 23
+        versionName "2.1.0-portal"
         multiDexEnabled true
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile rootProject.file(signingStoreFile)
+                storePassword signingStorePassword
+                keyAlias signingKeyAlias
+                keyPassword signingKeyPassword
+                v1SigningEnabled true
+                v2SigningEnabled true
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     compileOptions {
@@ -36,7 +65,6 @@ android {
     }
 
     buildFeatures {
-        // AGP 8 默认关闭 BuildConfig 生成，NetworkListFragment/DebugLog 依赖它
         buildConfig true
     }
     configurations {
@@ -52,15 +80,9 @@ dependencies {
     implementation project(':core')
 
     implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'com.google.android.material:material:1.9.0'
-    implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
-    implementation 'androidx.navigation:navigation-fragment:2.5.3'
-    implementation 'androidx.navigation:navigation-ui:2.5.3'
     implementation 'androidx.preference:preference:1.2.0'
-    implementation 'androidx.legacy:legacy-support-v4:1.0.0'
     implementation 'androidx.recyclerview:recyclerview:1.3.0'
-    implementation "androidx.swiperefreshlayout:swiperefreshlayout:1.1.0"
-    implementation 'commons-io:commons-io:2.11.0'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.0.4'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
@@ -68,10 +90,7 @@ dependencies {
     implementation 'org.greenrobot:greendao:3.3.0'
     implementation 'org.greenrobot:eventbus:3.2.0'
     implementation 'commons-validator:commons-validator:1.7'
-    implementation "androidx.multidex:multidex:2.0.1"
-    // QR code scan for planet server URL
-    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
-    //noinspection AnnotationProcessorOnCompilePath
+    implementation 'androidx.multidex:multidex:2.0.1'
     compileOnly 'org.projectlombok:lombok:1.18.34'
     annotationProcessor 'org.projectlombok:lombok:1.18.34'
 }

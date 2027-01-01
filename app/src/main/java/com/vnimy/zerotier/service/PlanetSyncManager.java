@@ -7,17 +7,19 @@ import android.util.Log;
 import androidx.preference.PreferenceManager;
 
 import com.vnimy.zerotier.util.Constants;
+import com.vnimy.zerotier.util.DiagnosticLogger;
 import com.vnimy.zerotier.util.PlanetSyncer;
 
 import java.io.File;
 
 /**
- * 行星服务器（Planet 服务器）同步：把远端 planet 下载到内核读取的路径。
+ * 行星服务器（Planet 服务器）管理与同步。
  *
- * <p>落盘路径与切换方式完全复用原有的自定义 Planet 机制：
- * core（ZT 1.12.2）读取 planet 状态对象时使用文件名 {@code planet}，
- * {@link DataStore} 在 {@code planet_use_custom} 打开时把它重定向到
+ * <p>落盘路径完全复用上游机制：{@link DataStore} 在 {@code planet_use_custom} 为 true
+ * 且 {@code planet.custom} 有效时，将 ZeroTierOne core 的 {@code planet} 读取重定向到
  * {@code getFilesDir()/planet.custom}。</p>
+ *
+ * Modified for PS Portal edition (2027-01-01).
  */
 public final class PlanetSyncManager {
 
@@ -26,29 +28,53 @@ public final class PlanetSyncManager {
     private PlanetSyncManager() {
     }
 
-    /**
-     * 内核读取 planet 时实际落盘的文件
-     */
     public static File customPlanetFile(Context context) {
         return new File(context.getFilesDir(), Constants.FILE_CUSTOM_PLANET);
     }
 
-    /**
-     * 上一份可用 planet 的备份
-     */
     public static File customPlanetBackupFile(Context context) {
         return new File(context.getFilesDir(), Constants.FILE_PLANET_BACKUP);
     }
 
-    /**
-     * 是否配置了行星服务器地址。未配置时整个同步链路不产生任何副作用。
-     */
+    public static boolean isUsingCustomPlanet(Context context) {
+        return preferences(context).getBoolean(Constants.PREF_PLANET_USE_CUSTOM, false)
+                && hasValidCustomPlanet(context);
+    }
+
+    public static boolean hasValidCustomPlanet(Context context) {
+        return PlanetSyncer.validatePlanetFile(customPlanetFile(context)) == null;
+    }
+
+    public static PlanetSyncer.PlanetInfo inspectCustomPlanet(Context context) {
+        return PlanetSyncer.inspectPlanetFile(customPlanetFile(context));
+    }
+
     public static boolean isEnabled(Context context) {
         return !PlanetSyncer.normalizeUrl(configuredUrl(context)).isEmpty();
     }
 
     public static String configuredUrl(Context context) {
         return preferences(context).getString(Constants.PREF_PLANET_SERVER_URL, "");
+    }
+
+    public static String appliedUrl(Context context) {
+        return preferences(context).getString(Constants.PREF_PLANET_APPLIED_URL, "");
+    }
+
+    public static boolean isAutoUpdateEnabled(Context context) {
+        return preferences(context).getBoolean(Constants.PREF_PLANET_SERVER_AUTO_UPDATE, false);
+    }
+
+    public static long lastSyncTimestamp(Context context) {
+        return preferences(context).getLong(Constants.PREF_PLANET_SERVER_LAST_SYNC, 0L);
+    }
+
+    public static String lastResultMessage(Context context) {
+        return preferences(context).getString(Constants.PREF_PLANET_LAST_RESULT, "");
+    }
+
+    public static boolean lastResultSuccess(Context context) {
+        return preferences(context).getBoolean(Constants.PREF_PLANET_LAST_SUCCESS, true);
     }
 
     /**
@@ -58,34 +84,30 @@ public final class PlanetSyncManager {
         if (!isEnabled(context)) {
             return false;
         }
-        if (preferences(context).getBoolean(Constants.PREF_PLANET_SERVER_AUTO_UPDATE, false)) {
-            // 自动更新：每次启动都拉取
+        if (isAutoUpdateEnabled(context)) {
             return true;
         }
-        // 非自动更新：只在本地还没有可用 planet 时拉取
-        return PlanetSyncer.validatePlanetFile(customPlanetFile(context)) != null;
+        // 仅当启用自定义 Planet 且本地缺失有效文件时才尝试拉取
+        return preferences(context).getBoolean(Constants.PREF_PLANET_USE_CUSTOM, false)
+                && !hasValidCustomPlanet(context);
     }
 
     /**
-     * 启动 core 之前调用。需要时下载 planet，并保证失败时回退到上一份或内置 planet。
-     *
-     * @return 本次同步结果；未配置地址时返回 null（不改变原有行为）
+     * 启动 core 之前在后台线程调用。失败时保留上一份有效自定义 Planet，否则安全回退到内置 Planet。
      */
     public static PlanetSyncer.Result syncBeforeStart(Context context) {
-        if (!isEnabled(context)) {
+        if (!isEnabled(context) || !preferences(context).getBoolean(Constants.PREF_PLANET_USE_CUSTOM, false)) {
             return null;
         }
         PlanetSyncer.Result result = null;
         if (needsSync(context)) {
             result = syncNow(context);
         }
-        // 无论成功与否，只有在本地存在合法 planet 时才启用自定义 planet，
-        // 否则关闭开关，让内核回退到内置 planet。
-        boolean usable = PlanetSyncer.validatePlanetFile(customPlanetFile(context)) == null;
+        boolean usable = hasValidCustomPlanet(context);
         boolean current = preferences(context).getBoolean(Constants.PREF_PLANET_USE_CUSTOM, false);
-        if (current != usable) {
-            preferences(context).edit().putBoolean(Constants.PREF_PLANET_USE_CUSTOM, usable).apply();
-            Log.i(TAG, "planet_use_custom -> " + usable);
+        if (current && !usable) {
+            preferences(context).edit().putBoolean(Constants.PREF_PLANET_USE_CUSTOM, false).apply();
+            DiagnosticLogger.warn("PLANET", "自定义 Planet 不可用，自动回退至官方默认 Planet");
         }
         Log.i(TAG, "Planet before start: usable=" + usable
                 + ", result=" + (result == null ? "not needed" : result.toString()));
@@ -93,39 +115,133 @@ public final class PlanetSyncManager {
     }
 
     /**
-     * 立即下载一次（设置页“保存并同步”也走这里）
+     * 使用给定参数下载、校验并应用自定义 Planet。
+     * 下载或校验失败时保留原有有效配置和文件，绝不覆盖有效 planet.custom，也不修改节点身份。
      */
-    public static PlanetSyncer.Result syncNow(Context context) {
-        SharedPreferences preferences = preferences(context);
-        String url = preferences.getString(Constants.PREF_PLANET_SERVER_URL, "");
-        String token = preferences.getString(Constants.PREF_PLANET_SERVER_TOKEN, "");
-        String sha256 = preferences.getString(Constants.PREF_PLANET_SERVER_SHA256, "");
+    public static PlanetSyncer.Result downloadAndApply(Context context, String url,
+                                                       String token, String expectSha256,
+                                                       boolean autoUpdate) {
+        String safeUrl = DiagnosticLogger.sanitizeUrl(PlanetSyncer.normalizeUrl(url));
+        DiagnosticLogger.info("PLANET", "开始下载自定义 Planet: " + safeUrl);
+
         File filesDir = context.getFilesDir();
         PlanetSyncer.Result result = PlanetSyncer.downloadAndInstall(
                 new File(filesDir, Constants.FILE_CUSTOM_PLANET),
                 new File(filesDir, Constants.FILE_PLANET_TEMP),
                 new File(filesDir, Constants.FILE_PLANET_BACKUP),
-                url, token, sha256);
+                url, token, expectSha256);
+
+        SharedPreferences prefs = preferences(context);
         if (result.success) {
-            preferences.edit()
+            String normalizedUrl = PlanetSyncer.normalizeUrl(url);
+            String summary = "已应用自定义 Planet（" + result.size + " B"
+                    + (result.info != null ? ", 根节点: " + result.info.rootCount : "")
+                    + ", SHA256: " + shortHash(result.sha256) + "）";
+            prefs.edit()
+                    .putString(Constants.PREF_PLANET_SERVER_URL, normalizedUrl)
+                    .putString(Constants.PREF_PLANET_APPLIED_URL, DiagnosticLogger.sanitizeUrl(normalizedUrl))
+                    .putString(Constants.PREF_PLANET_SERVER_TOKEN, token == null ? "" : token.trim())
+                    .putString(Constants.PREF_PLANET_SERVER_SHA256, expectSha256 == null ? "" : expectSha256.trim())
+                    .putBoolean(Constants.PREF_PLANET_SERVER_AUTO_UPDATE, autoUpdate)
+                    .putBoolean(Constants.PREF_PLANET_USE_CUSTOM, true)
                     .putLong(Constants.PREF_PLANET_SERVER_LAST_SYNC, System.currentTimeMillis())
+                    .putBoolean(Constants.PREF_PLANET_LAST_SUCCESS, true)
+                    .putString(Constants.PREF_PLANET_LAST_RESULT, summary)
                     .apply();
-            preferences.edit().putBoolean(Constants.PREF_PLANET_USE_CUSTOM, true).apply();
-            Log.i(TAG, "Planet updated from " + url + ", sha256=" + result.sha256);
+            DiagnosticLogger.info("PLANET", summary + " 来源=" + safeUrl);
         } else {
-            Log.w(TAG, "Planet sync failed: " + result.message);
+            String failMsg = "导入失败（保留原配置）: " + result.message;
+            prefs.edit()
+                    .putBoolean(Constants.PREF_PLANET_LAST_SUCCESS, false)
+                    .putString(Constants.PREF_PLANET_LAST_RESULT, failMsg)
+                    .apply();
+            DiagnosticLogger.warn("PLANET", failMsg + " 来源=" + safeUrl);
         }
         return result;
     }
 
     /**
-     * 回退说明，用于提示用户当前实际生效的 planet 来源
+     * 使用当前保存的参数立即同步一次。
      */
-    public static String fallbackDescription(Context context) {
-        if (PlanetSyncer.validatePlanetFile(customPlanetFile(context)) == null) {
-            return "上一份已校验的 planet";
+    public static PlanetSyncer.Result syncNow(Context context) {
+        SharedPreferences prefs = preferences(context);
+        return downloadAndApply(
+                context,
+                prefs.getString(Constants.PREF_PLANET_SERVER_URL, ""),
+                prefs.getString(Constants.PREF_PLANET_SERVER_TOKEN, ""),
+                prefs.getString(Constants.PREF_PLANET_SERVER_SHA256, ""),
+                prefs.getBoolean(Constants.PREF_PLANET_SERVER_AUTO_UPDATE, false)
+        );
+    }
+
+    /**
+     * 切换使用本地已保存的有效自定义 Planet（不重新下载）。
+     */
+    public static boolean switchToExistingCustom(Context context) {
+        if (!hasValidCustomPlanet(context)) {
+            return false;
         }
-        return "ZeroTier 内置 planet";
+        preferences(context).edit()
+                .putBoolean(Constants.PREF_PLANET_USE_CUSTOM, true)
+                .putBoolean(Constants.PREF_PLANET_LAST_SUCCESS, true)
+                .putString(Constants.PREF_PLANET_LAST_RESULT, "已切换为本地已保存的自定义 Planet")
+                .apply();
+        DiagnosticLogger.info("PLANET", "切换为本地已保存的自定义 Planet");
+        return true;
+    }
+
+    /**
+     * 恢复为 ZeroTier 官方默认 Planet。
+     * 仅调整 Planet 配置与自定义文件，绝不删除 identity.public / identity.secret 或网络列表。
+     */
+    public static void resetToOfficial(Context context, boolean deleteCustomFile) {
+        if (deleteCustomFile) {
+            File custom = customPlanetFile(context);
+            if (custom.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                custom.delete();
+            }
+            File backup = customPlanetBackupFile(context);
+            if (backup.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                backup.delete();
+            }
+            // 删除 core 缓存的官方 planet 副本，确保干净重建内置官方 planet
+            File cached = new File(context.getFilesDir(), Constants.FILE_PLANET);
+            if (cached.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                cached.delete();
+            }
+        }
+        SharedPreferences.Editor editor = preferences(context).edit()
+                .putBoolean(Constants.PREF_PLANET_USE_CUSTOM, false)
+                .putBoolean(Constants.PREF_PLANET_SERVER_AUTO_UPDATE, false)
+                .putBoolean(Constants.PREF_PLANET_LAST_SUCCESS, true)
+                .putString(Constants.PREF_PLANET_LAST_RESULT,
+                        deleteCustomFile ? "已恢复官方默认 Planet 并清理自定义文件" : "已切换回官方默认 Planet");
+        if (deleteCustomFile) {
+            editor.remove(Constants.PREF_PLANET_SERVER_URL)
+                    .remove(Constants.PREF_PLANET_APPLIED_URL)
+                    .remove(Constants.PREF_PLANET_SERVER_TOKEN)
+                    .remove(Constants.PREF_PLANET_SERVER_SHA256)
+                    .remove(Constants.PREF_PLANET_SERVER_LAST_SYNC);
+        }
+        editor.apply();
+        DiagnosticLogger.info("PLANET", "恢复官方默认 Planet (deleteCustomFile=" + deleteCustomFile + ")");
+    }
+
+    public static String fallbackDescription(Context context) {
+        if (hasValidCustomPlanet(context)) {
+            return "上一份已校验的自定义 Planet";
+        }
+        return "ZeroTier 官方默认 Planet";
+    }
+
+    public static String shortHash(String sha256) {
+        if (sha256 == null || sha256.length() < 12) {
+            return sha256 == null ? "" : sha256;
+        }
+        return sha256.substring(0, 12) + "…";
     }
 
     private static SharedPreferences preferences(Context context) {
